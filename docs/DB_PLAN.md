@@ -51,7 +51,8 @@ Status: agreed with the user 2026-09-28. This file is the spec for `relphot db` 
   night review, the `PATCH /api/object` shorthands, `PATCH /api/detection` (one event; for EXOP also the bulk
   `POST /api/detections/review` and "keep this") and the worker's RERUN event. A night with no event of the kind
   keeps its verdict on its own; the note is never mirrored. A night reload keeps the reviews and re-attaches the
-  saved statuses by object and kind; a new variability event of a night with a VAR verdict then takes the verdict.
+  saved statuses; a night whose active events then no longer say its EXOP or VAR verdict (a new event no saved
+  review reached) has them set to it as the web would (`load_night._align_night_events`).
   `migration 015` brought the stored rows into agreement, night -> events (what the person set).
   After a web write that changes a flag the object's class and period are re-derived at once
   (`objperiod.refresh_derived`: `refresh_flags` and `refresh_period`; the web cannot import `relphot.db`, which

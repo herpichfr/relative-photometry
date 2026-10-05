@@ -15,7 +15,7 @@ import pytest
 
 from relphot.db.analyze import _select_target_obj_ids
 from relphot.db.connect import resolve_dsn
-from relphot.db.load_night import _align_variability_events
+from relphot.db.load_night import _align_night_events
 from relphot.db.schema import init_schema
 from relphot.exceptions import ConfigError
 from relphot.objflags import (
@@ -273,13 +273,72 @@ def test_a_reloaded_night_gives_a_new_variability_event_the_night_verdict(test_c
         )
     test_conn.commit()
     with test_conn.cursor() as cur:
-        assert _align_variability_events(cur, n1) == 1
-        assert _align_variability_events(cur, n1) == 0  # nothing left to set
+        assert _align_night_events(cur, n1) == 1
+        assert _align_night_events(cur, n1) == 0  # nothing left to set
     assert _statuses(test_conn, rejected_by_person, new_event, untouched, quiet_event) == [
         "REJECTED", "CONFIRMED", "UNCONFIRMED", "UNCONFIRMED"
     ]
     # a verdict in the middle of an event-less night (an EXOP-only one) is none of its business
     assert _reviews(test_conn, star) == [(n1, None, "CONFIRMED", None)]
+
+
+def _exop_verdict(conn, obj_id: int, night_id: int, verdict: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.user_night_review (obj_id, night_id, exop_verdict) "
+            "VALUES (%s, %s, %s)",
+            (obj_id, night_id, verdict),
+        )
+    conn.commit()
+
+
+def test_a_reloaded_night_rejects_a_new_transit_under_a_rejected_exop_verdict(test_conn) -> None:
+    n1 = _night(test_conn, "n1")
+    star = _star(test_conn, "A", [n1])
+    old = _event(test_conn, star, n1, kind="transit", status="REJECTED")
+    new = _event(test_conn, star, n1, kind="transit")
+    _exop_verdict(test_conn, star, n1, "REJECTED")
+    with test_conn.cursor() as cur:
+        assert _align_night_events(cur, n1) == 1
+        assert _align_night_events(cur, n1) == 0
+    assert _statuses(test_conn, old, new) == ["REJECTED", "REJECTED"]
+
+
+def test_a_confirmed_night_with_its_confirmed_transit_keeps_a_new_one_open(test_conn) -> None:
+    n1 = _night(test_conn, "n1")
+    star = _star(test_conn, "A", [n1])
+    kept = _event(test_conn, star, n1, kind="transit", status="CONFIRMED")
+    new = _event(test_conn, star, n1, kind="transit")
+    _exop_verdict(test_conn, star, n1, "CONFIRMED")
+    with test_conn.cursor() as cur:
+        assert _align_night_events(cur, n1) == 0
+    assert _statuses(test_conn, kept, new) == ["CONFIRMED", "UNCONFIRMED"]
+
+
+def test_a_confirmed_night_whose_confirmed_transit_was_lost_confirms_the_new_one(test_conn) -> None:
+    n1 = _night(test_conn, "n1")
+    star = _star(test_conn, "A", [n1])
+    new = _event(test_conn, star, n1, kind="transit")
+    _exop_verdict(test_conn, star, n1, "CONFIRMED")
+    with test_conn.cursor() as cur:
+        assert _align_night_events(cur, n1) == 1
+    assert _statuses(test_conn, new) == ["CONFIRMED"]
+
+
+def test_the_reload_alignment_leaves_a_superseded_transit_alone(test_conn) -> None:
+    n1 = _night(test_conn, "n1")
+    star = _star(test_conn, "A", [n1])
+    active = _event(test_conn, star, n1, kind="transit")
+    superseded = _event(test_conn, star, n1, kind="transit")
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE relphot.detection SET superseded_by = %s WHERE det_id = %s",
+            (active, superseded),
+        )
+    _exop_verdict(test_conn, star, n1, "REJECTED")
+    with test_conn.cursor() as cur:
+        assert _align_night_events(cur, n1) == 1
+    assert _statuses(test_conn, active, superseded) == ["REJECTED", "UNCONFIRMED"]
 
 
 # --------------------------------------------------------------------------
