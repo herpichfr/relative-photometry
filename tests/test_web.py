@@ -1413,6 +1413,7 @@ def test_put_review_upserts_and_returns_the_new_flags(client, test_conn) -> None
         "is_exop": True, "is_var": False, "class": "EXOP", "class_source": "manual",
         "exop_source": "manual", "var_source": "auto", "n_review_pending": 0,
         "n_nights_reviewed": 1,
+        "period": None, "period_source": None, "period_err": None, "period_n_nights": None,
     }
     assert _review_rows(test_conn, ids["obj_unc"]) == [
         (ids["night1"], "CONFIRMED", None, "dip visible")
@@ -3852,7 +3853,7 @@ def test_night_with_several_transit_events_and_mixed_verdicts(client, test_conn)
     assert _event_statuses(test_client, obj)[det_c] == "UNCONFIRMED"
 
 
-def test_patch_detection_on_a_transit_event_writes_the_night_verdict_other_kinds_do_not(
+def test_patch_detection_on_an_event_writes_the_night_verdict_of_its_own_flag(
     client, test_conn
 ) -> None:
     test_client, ids = client
@@ -3873,8 +3874,8 @@ def test_patch_detection_on_a_transit_event_writes_the_night_verdict_other_kinds
         var_det, var_obj, var_night = cur.fetchone()
     resp = test_client.patch(f"/api/detection/{var_det}", json={"status": "REJECTED"})
     assert resp.status_code == 200
-    assert _exop_rows(test_conn, var_obj) == []  # a VAR event is not an EXOP verdict
-    assert var_night
+    # a variability event is the night's VAR verdict, never an EXOP one
+    assert _exop_rows(test_conn, var_obj) == [(var_night, None, "REJECTED", None)]
 
 
 def test_object_flag_shorthand_follows_to_the_transit_events(client, test_conn) -> None:
@@ -4046,3 +4047,234 @@ def test_two_stars_of_one_night_are_never_linked_and_get_no_keep_this(client, te
             cur.execute(
                 "UPDATE relphot.detection SET obj_id = obj_id WHERE det_id = %s", (det_a,)
             )
+
+
+# --------------------------------------------------------------------------
+# one verdict, two views for VAR: a night's VAR verdict and its variability events
+# --------------------------------------------------------------------------
+
+
+def _var_event(test_conn, obj_id: int) -> tuple[int, int]:
+    """``(det_id, night_id)`` of the object's one per-night variability event."""
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT det_id, night_id FROM relphot.detection "
+            "WHERE obj_id = %s AND kind = 'variable'",
+            (obj_id,),
+        )
+        return cur.fetchone()
+
+
+def _det_status(test_conn, det_id: int) -> str | None:
+    test_conn.rollback()
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT status FROM relphot.detection WHERE det_id = %s", (det_id,))
+        return cur.fetchone()[0]
+
+
+def _var_reviewed_at(test_conn, obj_id: int):
+    test_conn.rollback()
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT var_reviewed_at FROM relphot.object WHERE obj_id = %s", (obj_id,))
+        return cur.fetchone()[0]
+
+
+def test_night_var_verdict_sets_the_variability_events_of_that_night(client, test_conn) -> None:
+    test_client, ids = client
+    obj = ids["obj_var"]
+    det, night = _var_event(test_conn, obj)  # one variability event, on night 1
+    url = f"/api/object/{obj}/night/{night}/review"
+    assert _var_reviewed_at(test_conn, obj) is None
+
+    data = test_client.put(url, json={"var": "REJECTED", "note": "ringing"}).json()
+    assert data["var_events_updated"] == [det] and data["events_updated"] == []
+    assert _det_status(test_conn, det) == "REJECTED"
+    first_stamp = _var_reviewed_at(test_conn, obj)
+    assert first_stamp is not None
+
+    # the same VAR verdict again (only the note changed) touches no event and does not re-stamp
+    data = test_client.put(url, json={"var": "REJECTED", "note": "ringing 2"}).json()
+    assert data["var_events_updated"] == []
+    assert _var_reviewed_at(test_conn, obj) == first_stamp
+
+    # every event was REJECTED: CONFIRMED confirms it
+    data = test_client.put(url, json={"var": "CONFIRMED"}).json()
+    assert data["var_events_updated"] == [det] and _det_status(test_conn, det) == "CONFIRMED"
+    second_stamp = _var_reviewed_at(test_conn, obj)
+    assert second_stamp > first_stamp
+
+    # back to automatic: the event that carried the verdict is open again; the stamp moves
+    data = test_client.put(url, json={"var": None, "note": "x"}).json()
+    assert data["var_events_updated"] == [det] and _det_status(test_conn, det) == "UNCONFIRMED"
+    assert _exop_rows(test_conn, obj) == [(night, None, None, "x")]
+    third_stamp = _var_reviewed_at(test_conn, obj)
+    assert third_stamp > second_stamp
+    # deleting the review is the same as clearing it, and the EXOP side is never touched
+    test_client.put(url, json={"var": "REJECTED"})
+    resp = test_client.delete(url)
+    assert resp.json()["var_events_updated"] == [det] and resp.json()["events_updated"] == []
+    assert _det_status(test_conn, det) == "UNCONFIRMED"
+    assert _exop_rows(test_conn, obj) == []
+    assert _var_reviewed_at(test_conn, obj) > third_stamp
+
+
+def test_an_exop_verdict_leaves_the_var_side_alone(client, test_conn) -> None:
+    test_client, ids = client
+    obj = ids["obj_both"]  # two transit events, no variability event
+    url = f"/api/object/{obj}/night/{ids['night1']}/review"
+    data = test_client.put(url, json={"exop": "REJECTED"}).json()
+    assert data["events_updated"] == [ids["det_a"]] and data["var_events_updated"] == []
+    assert _var_reviewed_at(test_conn, obj) is None  # no VAR verdict was set
+
+
+def test_patch_detection_on_a_variability_event_writes_the_night_var_verdict(
+    client, test_conn
+) -> None:
+    test_client, ids = client
+    obj = ids["obj_var"]
+    det, night = _var_event(test_conn, obj)
+    resp = test_client.patch(f"/api/detection/{det}", json={"status": "CONFIRMED"})
+    assert resp.status_code == 200
+    assert _exop_rows(test_conn, obj) == [(night, None, "CONFIRMED", None)]
+    stamp = _var_reviewed_at(test_conn, obj)
+    assert stamp is not None
+    # a notes-only edit changes no verdict
+    test_client.patch(f"/api/detection/{det}", json={"notes": "n"})
+    assert _exop_rows(test_conn, obj) == [(night, None, "CONFIRMED", None)]
+    assert _var_reviewed_at(test_conn, obj) == stamp
+    # the night's detail shows the verdict and the event agreeing
+    night_json = next(
+        n for n in test_client.get(f"/api/object/{obj}").json()["nights"]
+        if n["night_id"] == night
+    )
+    assert night_json["review_var"] == "CONFIRMED"
+    # back to open: the night has no verdict any more
+    test_client.patch(f"/api/detection/{det}", json={"status": "UNCONFIRMED"})
+    assert _exop_rows(test_conn, obj) == []
+    assert _var_reviewed_at(test_conn, obj) > stamp
+    # a transit event's status is an EXOP verdict and stamps nothing
+    exop_obj = ids["obj_exop"]
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT det_id FROM relphot.detection WHERE obj_id = %s AND kind = 'transit'",
+            (exop_obj,),
+        )
+        (transit,) = cur.fetchone()
+    test_client.patch(f"/api/detection/{transit}", json={"status": "REJECTED"})
+    assert _var_reviewed_at(test_conn, exop_obj) is None
+
+
+def test_object_var_shorthand_follows_to_the_variability_events(client, test_conn) -> None:
+    test_client, ids = client
+    obj = ids["obj_var"]  # a variability event on night 1; star_night rows on both nights
+    det, _night = _var_event(test_conn, obj)
+
+    assert test_client.patch(f"/api/object/{obj}", json={"is_var": False}).status_code == 200
+    assert _det_status(test_conn, det) == "REJECTED"
+    assert [r[2] for r in _exop_rows(test_conn, obj)] == ["REJECTED", "REJECTED"]
+    stamp = _var_reviewed_at(test_conn, obj)
+    assert stamp is not None
+
+    assert test_client.patch(f"/api/object/{obj}", json={"is_var": True}).status_code == 200
+    assert _det_status(test_conn, det) == "CONFIRMED"
+    assert _var_reviewed_at(test_conn, obj) > stamp
+
+    stamp = _var_reviewed_at(test_conn, obj)
+    assert test_client.patch(f"/api/object/{obj}", json={"var_source": "auto"}).status_code == 200
+    assert _det_status(test_conn, det) == "UNCONFIRMED"
+    assert _exop_rows(test_conn, obj) == []
+    assert _var_reviewed_at(test_conn, obj) > stamp
+    # the legacy class shorthand names the flag it sets
+    assert test_client.patch(f"/api/object/{obj}", json={"class": "VAR"}).status_code == 200
+    assert _det_status(test_conn, det) == "CONFIRMED"
+    # an EXOP-only edit does not stamp
+    other = ids["obj_exop"]
+    assert test_client.patch(f"/api/object/{other}", json={"is_exop": False}).status_code == 200
+    assert _var_reviewed_at(test_conn, other) is None
+
+
+def _add_period_evidence(test_conn, obj_id: int, *, bls: float | None, ls: float | None) -> None:
+    """Combined periodograms of the object: a strong BLS peak and/or a significant LS peak."""
+    with test_conn.cursor() as cur:
+        for method, peak, fap, extra in (
+            ("BLS", bls, None, '{"depth_snr": 30.0}'), ("LS", ls, 1e-10, None)
+        ):
+            if peak is None:
+                continue
+            cur.execute(
+                "INSERT INTO relphot.periodogram (obj_id, scope, method, fmin, df, n, power, "
+                "peak_period, peak_power, fap, extra, computed_at) VALUES "
+                "(%s, 'combined', %s, 0.1, 0.01, 2, %s, %s, 0.9, %s, %s::jsonb, now())",
+                (obj_id, method, [0.1, 0.9], peak, fap, extra),
+            )
+    test_conn.commit()
+
+
+def _object_period(test_conn, obj_id: int) -> tuple:
+    test_conn.rollback()
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT period, period_source, period_err, period_n_nights FROM relphot.object "
+            "WHERE obj_id = %s",
+            (obj_id,),
+        )
+        return cur.fetchone()
+
+
+def test_a_var_verdict_re_derives_the_class_and_the_period_at_once(client, test_conn) -> None:
+    test_client, ids = client
+    obj, night = ids["obj_unc"], ids["night1"]
+    _add_period_evidence(test_conn, obj, bls=0.27, ls=0.499)
+    with test_conn.cursor() as cur:  # the period a transit-planet reading left behind
+        cur.execute(
+            "UPDATE relphot.object SET period = 0.27, period_source = 'BLS' WHERE obj_id = %s",
+            (obj,),
+        )
+    test_conn.commit()
+
+    data = test_client.put(f"/api/object/{obj}/night/{night}/review", json={"var": "CONFIRMED"})
+    assert data.status_code == 200
+    body = data.json()["object"]
+    assert (body["class"], body["is_var"], body["var_source"]) == ("VAR", True, "manual")
+    # the BLS branch needs is_exop; the significant combined LS peak is the variable's period
+    assert (body["period"], body["period_source"]) == (0.499, "LS")
+    assert _object_period(test_conn, obj)[:2] == (0.499, "LS")
+    # clearing the verdict takes the flag, and the period that hung on it, away again; the
+    # PATCH response already carries the result
+    resp = test_client.patch(f"/api/object/{obj}", json={"var_source": "auto"})
+    assert (resp.json()["class"], resp.json()["period"], resp.json()["period_source"]) == (
+        "UNC", None, None
+    )
+
+
+def test_an_exop_verdict_re_derives_the_period_at_once(client, test_conn) -> None:
+    test_client, ids = client
+    obj, night = ids["obj_unc"], ids["night1"]
+    _add_period_evidence(test_conn, obj, bls=0.27, ls=None)
+    assert _object_period(test_conn, obj) == (None, None, None, None)
+
+    body = test_client.put(
+        f"/api/object/{obj}/night/{night}/review", json={"exop": "CONFIRMED"}
+    ).json()["object"]
+    assert (body["class"], body["period"], body["period_source"]) == ("EXOP", 0.27, "BLS")
+    body = test_client.put(
+        f"/api/object/{obj}/night/{night}/review", json={"exop": "REJECTED"}
+    ).json()["object"]
+    assert (body["class"], body["period"], body["period_source"]) == ("UNC", None, None)
+
+
+def test_a_verdict_leaves_a_manual_period_and_its_error_alone(client, test_conn) -> None:
+    test_client, ids = client
+    obj, night = ids["obj_unc"], ids["night1"]
+    _add_period_evidence(test_conn, obj, bls=0.27, ls=0.499)
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE relphot.object SET period = 5.0, period_source = 'manual', "
+            "period_err = 0.01, period_n_nights = 2 WHERE obj_id = %s",
+            (obj,),
+        )
+    test_conn.commit()
+    assert test_client.put(
+        f"/api/object/{obj}/night/{night}/review", json={"var": "CONFIRMED"}
+    ).status_code == 200
+    assert _object_period(test_conn, obj) == (5.0, "manual", 0.01, 2)

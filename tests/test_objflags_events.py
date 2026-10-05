@@ -1,15 +1,18 @@
-"""The mapping between a night's EXOP verdict and the status of its transit events (pure part)."""
+"""The mapping between a night's EXOP / VAR verdict and the status of its events (pure part)."""
 
 from __future__ import annotations
 
 import pytest
 
 from relphot.objflags import (
+    NIGHT_VAR_KINDS,
     competing_events,
     events_overlap,
     night_state,
+    night_verdict,
     plan_keep,
     plan_night_exop_to_events,
+    plan_night_to_events,
     transit_night_verdict,
 )
 
@@ -51,6 +54,33 @@ def test_plan_night_exop_to_events_clearing_resets_what_carried_the_verdict() ->
     events = [(1, "REJECTED"), (2, "CONFIRMED"), (3, "UNCONFIRMED"), (4, "REJECTED")]
     assert plan_night_exop_to_events(events, "REJECTED", None) == ([1, 4], "UNCONFIRMED")
     assert plan_night_exop_to_events(events, "CONFIRMED", None) == ([2], "UNCONFIRMED")
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [[], ["UNCONFIRMED"], [None], ["REJECTED", None], ["REJECTED"] * 2, ["CONFIRMED", None]],
+)
+def test_the_exop_names_are_the_generic_functions(statuses) -> None:
+    # one rule for the EXOP verdict (transit events) and the VAR verdict (variability events)
+    assert night_verdict(statuses) == transit_night_verdict(statuses)
+    events = list(enumerate(statuses))
+    for previous, new in ((None, "REJECTED"), (None, "CONFIRMED"), ("REJECTED", None)):
+        assert plan_night_to_events(events, previous, new) == plan_night_exop_to_events(
+            events, previous, new
+        )
+
+
+def test_plan_night_to_events_for_the_var_verdict_follows_the_same_rules() -> None:
+    events = [(1, None), (2, "REJECTED"), (3, "CONFIRMED"), (4, "UNCONFIRMED")]
+    assert plan_night_to_events(events, None, "REJECTED") == ([1, 3, 4], "REJECTED")
+    assert plan_night_to_events(events, None, "CONFIRMED") == ([1, 4], "CONFIRMED")
+    assert plan_night_to_events(events, "CONFIRMED", None) == ([3], "UNCONFIRMED")
+    assert plan_night_to_events(events, "REJECTED", None) == ([2], "UNCONFIRMED")
+
+
+def test_only_the_variable_kind_is_stored_per_night() -> None:
+    # the other kinds of NIGHT_VAR_KINDS are multi-night detections (night_id is NULL)
+    assert "variable" in NIGHT_VAR_KINDS
 
 
 def test_plan_night_exop_to_events_without_a_change_or_events_does_nothing() -> None:

@@ -442,7 +442,8 @@ function renderDetections(rows) {
     }
     const tdStatus = document.createElement("td");
     // a transit event's verdict is also its night's EXOP verdict: set it in Night reviews or in
-    // the similar-events window, not here; the other kinds keep their selector
+    // the similar-events window, not here; the other kinds keep their selector (a variable
+    // detection's status is its night's VAR verdict: patchDetection redraws Night reviews)
     tdStatus.appendChild(r.kind === "transit" ? detectionStatusText(r) : detectionStatusSelect(r));
     tr.appendChild(tdStatus);
     tbody.appendChild(tr);
@@ -1287,11 +1288,14 @@ async function saveNightReview(index, exopSel, varSel, noteInput, msgSpan) {
   renderMeta(obj);
   prefillEditBox(obj);
   const changed = (data.events_updated || []).length;
+  const changedVar = (data.var_events_updated || []).length;
   const message = `Saved night ${night.label}.`
-    + (changed ? ` ${changed} transit event(s) of this night set to match.` : "");
+    + (changed ? ` ${changed} transit event(s) of this night set to match.` : "")
+    + (changedVar ? ` ${changedVar} variable detection(s) of this night set to match.` : "");
   renderNightReviews(nights, obj, message);
-  if (changed) {
-    // the night's EXOP verdict is the status of its transit events: redraw them and the stack
+  if (changed || changedVar) {
+    // the night's EXOP verdict is the status of its transit events and its VAR verdict that of
+    // its variable detections: redraw both tables and the stack
     await refreshObject(message);
     if (state.similar) loadSimilar(state.similar.detId, true);
   }

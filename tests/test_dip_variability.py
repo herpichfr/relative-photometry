@@ -153,6 +153,52 @@ def test_phase_thresholds_come_from_the_settings() -> None:
 
 
 # --------------------------------------------------------------------------
+# a measured period that is half the orbital one (try_double)
+# --------------------------------------------------------------------------
+
+
+def test_a_half_period_with_one_eclipse_per_orbit_needs_the_double_trial() -> None:
+    flux_of = _eclipses()  # one eclipse per PERIOD: a periodogram would peak at PERIOD / 2
+    tc = T0 + 8 * PERIOD
+    args = (_event_night(flux_of, tc), _other_nights(flux_of), tc, DUR_H, [], [], PERIOD / 2)
+    plain = variability_verdict(*args)
+    # folded at half the period the eclipse and the empty half cycle share a phase: half a dip
+    assert not plain.phase and plain.cov >= 0.8 and plain.ratio < 0.7
+    doubled = variability_verdict(*args, None, None, True)
+    assert doubled.phase and doubled.phase_factor == 2 and doubled.ratio >= 0.7
+    # the right period fires at once, and the trial changes nothing there
+    right = variability_verdict(*args[:-1], PERIOD, None, None, True)
+    assert right.phase and right.phase_factor == 1
+    assert variability_verdict(*args[:-1], PERIOD).ratio == right.ratio
+
+
+def test_a_half_period_with_two_equal_eclipses_needs_no_trial() -> None:
+    first, second = _eclipses(0.15, 0.0), _eclipses(0.15, 0.5)
+
+    def flux_of(t):
+        return first(t) * second(t)
+
+    tc = T0 + 8 * PERIOD
+    args = (_event_night(flux_of, tc), _other_nights(flux_of), tc, DUR_H, [], [], PERIOD / 2)
+    assert variability_verdict(*args).phase_factor == 1
+    assert variability_verdict(*args).phase
+
+
+def test_the_double_trial_does_not_fire_for_a_flat_star() -> None:
+    def flat(t):
+        return np.ones_like(t)
+
+    tc = T0 + 8 * PERIOD
+    event = _event_night(flat, tc)
+    t, f, e = event
+    event = (t, f * (1.0 - 0.15 * (np.abs(t - tc) <= 0.5 * DUR_H / 24.0)), e)  # a real transit
+    verdict = variability_verdict(
+        event, _other_nights(flat), tc, DUR_H, [], [], PERIOD / 2, None, None, True
+    )
+    assert not verdict.fired and verdict.phase_factor == 1
+
+
+# --------------------------------------------------------------------------
 # repeat test
 # --------------------------------------------------------------------------
 

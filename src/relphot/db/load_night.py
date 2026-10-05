@@ -14,7 +14,10 @@ survive the reload); a new night is always evaluated automatically. The night's
 detections are deleted, but a person's ``status``/``notes`` on them are saved first and
 re-attached to the matching new detection (or, when none matches, kept in
 ``relphot.detection_review_orphan``); an object with user_night_review rows is never
-dropped as an orphan. A transit detection whose flags include EDGE or PARTIAL is stored
+dropped as an orphan. A night's VAR verdict is the status of its variability events too
+(:mod:`relphot.objflags`): after the re-attach, a new variability event that no saved review
+reached takes the verdict of its night (the EXOP verdict stays as the re-attach leaves it). A
+transit detection whose flags include EDGE or PARTIAL is stored
 with ``duration_lower_limit`` set (its duration is only a minimum). Only ``origin = 'search'``
 detections are deleted and re-created: a detection a person created by reprocessing
 (``origin = 'user'``, see :mod:`relphot.db.reprocess`) survives a reload.
@@ -50,6 +53,7 @@ from psycopg.types.json import Jsonb
 from relphot.config import DbSettings, Settings
 from relphot.db.refresh import refresh_objects
 from relphot.exceptions import NightLoadError
+from relphot.objflags import apply_night_verdict_to_events
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +305,26 @@ def _restore_detection_reviews(
             )
             n_orphaned += 1
     return n_restored, n_orphaned
+
+
+def _align_variability_events(cur: psycopg.Cursor, night_id: int) -> int:
+    """Set the reloaded night's variability events to the night's VAR verdicts.
+
+    A night's VAR verdict and the status of its variability events are one value
+    (:func:`relphot.objflags.apply_night_verdict_to_events`); the saved statuses are re-attached by
+    object and kind, so an event the reload created that none of them reached would stay open under
+    a verdict. It takes the verdict, as it would in the web (a person's rejection of another event
+    stands). Returns the number of events set.
+    """
+    cur.execute(
+        "SELECT obj_id, var_verdict FROM relphot.user_night_review "
+        "WHERE night_id = %s AND var_verdict IS NOT NULL ORDER BY obj_id",
+        (night_id,),
+    )
+    return sum(
+        len(apply_night_verdict_to_events(cur, "var", obj_id, [(night_id, None, verdict)]))
+        for obj_id, verdict in cur.fetchall()
+    )
 
 
 def _restore_supersede_links(
@@ -978,6 +1002,7 @@ def load_night(
 
             if saved_reviews:
                 _restore_detection_reviews(cur, night_id, saved_reviews)
+            _align_variability_events(cur, night_id)
             if saved_links:
                 _restore_supersede_links(cur, night_id, saved_links)
 

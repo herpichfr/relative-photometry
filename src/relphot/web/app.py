@@ -35,14 +35,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from relphot.config import DbSettings
 from relphot.objflags import (
+    NIGHT_VAR_KINDS,
     PLANET_CATALOGS,
+    apply_night_verdict_to_events,
     competing_events,
     keep_transit_event,
     night_state,
-    plan_night_exop_to_events,
-    refresh_flags,
-    sync_night_exop_from_events,
+    stamp_var_reviewed,
+    sync_night_from_events,
 )
+from relphot.objperiod import refresh_derived
 from relphot.repeat import (
     decision_tol_days,
     load_families,
@@ -2023,7 +2025,9 @@ class ObjectPatchBody(BaseModel):
     shorthand: ``class`` sets the flags it names to true (``'UNC'`` clears both) and
     leaves the other flag alone; ``class_source`` = ``'auto'`` resets both flags.
     Verdicts are then re-evaluated per-night via ``refresh_flags``, and ``class`` /
-    ``class_source`` on the object row are re-derived from the result (never set directly).
+    ``class_source`` on the object row are re-derived from the result (never set directly), and
+    so are the period and its source (``refresh_derived``). A verdict is also the status of that
+    night's events (transit for EXOP, variability for VAR): the shorthand sets them to match.
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -2041,53 +2045,28 @@ class ObjectPatchBody(BaseModel):
 
 
 # --------------------------------------------------------------------------
-# One verdict, two views: a night's EXOP verdict and the person's status on its transit events
+# One verdict, two views: a night's verdict and the person's status on its events
 #
 # ``relphot.user_night_review.exop_verdict`` (Night reviews) and ``relphot.detection.status`` of
 # the ``kind = 'transit'`` events of that object and night (Transit events, Similar events) are
-# kept equal by every web write, in the transaction of that write:
+# kept equal by every web write, in the transaction of that write; so are
+# ``relphot.user_night_review.var_verdict`` and the status of the object's per-night variability
+# events of that night (``NIGHT_VAR_KINDS``, in practice ``kind = 'variable'``: the Detections
+# table's selector):
 #   events -> night: CONFIRMED if any event is CONFIRMED, else REJECTED if all are REJECTED,
-#                    else no verdict (``transit_night_verdict``);
+#                    else no verdict (``objflags.night_verdict``);
 #   night -> events: REJECTED rejects all, CONFIRMED confirms the open ones, clearing resets the
-#                    events that carried the cleared verdict (``plan_night_exop_to_events``).
+#                    events that carried the cleared verdict (``objflags.plan_night_to_events``).
 # Only the ACTIVE events take part: an event superseded by another of the same light curve (a
 # RERUN of the same transit, ``detection.superseded_by``) keeps its status but is out of both
 # directions until "keep this" (``POST /api/detection/{det_id}/keep``) makes it active again.
-# The VAR verdict and the night's note are not mirrored. A night with no transit event keeps its
-# EXOP verdict on its own.
+# The night's note is not mirrored. A night with no event of the kind keeps its verdict on its own.
+# Every write that changes a flag then re-derives the object's flags, class and period
+# (``refresh_derived``: the part of ``relphot.db.refresh.refresh_objects`` a verdict can change,
+# which the web cannot import: ``relphot.db`` needs pandas, and the web role may only write those
+# columns), and every write of a VAR verdict stamps ``object.var_reviewed_at`` so that the next
+# ``relphot db analyze`` fits the object's period again.
 # --------------------------------------------------------------------------
-
-
-def _transit_events_of_night(cur, obj_id: int, night_id: int) -> list[tuple[int, str | None]]:
-    """``(det_id, status)`` of the active transit events of one object on one night."""
-    cur.execute(
-        "SELECT det_id, status FROM relphot.detection "
-        "WHERE obj_id = %s AND night_id = %s AND kind = 'transit' AND superseded_by IS NULL "
-        "ORDER BY det_id",
-        (obj_id, night_id),
-    )
-    return cur.fetchall()
-
-
-def _apply_night_exop_to_events(
-    cur, obj_id: int, changes: list[tuple[int, str | None, str | None]]
-) -> list[int]:
-    """Night -> events: set the transit events of each ``(night_id, previous, new)`` EXOP verdict
-    change as ``plan_night_exop_to_events`` says. Returns the ``det_id`` s whose status changed."""
-    changed: list[int] = []
-    for night_id, previous, new in changes:
-        det_ids, status = plan_night_exop_to_events(
-            _transit_events_of_night(cur, obj_id, night_id), previous, new
-        )
-        if det_ids:
-            cur.execute(
-                "UPDATE relphot.detection SET status = %s WHERE det_id = ANY(%s)",
-                (status, det_ids),
-            )
-            changed.extend(det_ids)
-    return sorted(changed)
-
-
 
 
 def _flag_edits(provided: dict) -> tuple[dict[str, bool | None], dict[str, str | None]]:
@@ -2149,22 +2128,23 @@ def patch_object(obj_id: int, body: ObjectPatchBody):
     flags, sources = _flag_edits(provided)
     with get_rw_conn() as conn, conn.cursor() as cur:
         if flags or sources:
-            exop_changes: list[tuple[int, str | None, str | None]] = []
-            if "exop" in flags or sources.get("exop") == "auto":
-                cur.execute(
-                    "SELECT exop_verdict, night_id FROM relphot.user_night_review "
-                    "WHERE obj_id = %s",
-                    (obj_id,),
-                )
-                previous = {night: verdict for verdict, night in cur.fetchall()}
-                if "exop" in flags:
+            changes: dict[str, list[tuple[int, str | None, str | None]]] = {"exop": [], "var": []}
+            for key in ("exop", "var"):
+                if key in flags or sources.get(key) == "auto":
                     cur.execute(
-                        "SELECT night_id FROM relphot.star_night WHERE obj_id = %s", (obj_id,)
+                        f"SELECT {key}_verdict, night_id FROM relphot.user_night_review "
+                        "WHERE obj_id = %s",
+                        (obj_id,),
                     )
-                    new = "CONFIRMED" if flags["exop"] else "REJECTED"
-                    exop_changes = [(n, previous.get(n), new) for (n,) in cur.fetchall()]
-                else:
-                    exop_changes = [(n, v, None) for n, v in previous.items()]
+                    previous = {night: verdict for verdict, night in cur.fetchall()}
+                    if key in flags:
+                        cur.execute(
+                            "SELECT night_id FROM relphot.star_night WHERE obj_id = %s", (obj_id,)
+                        )
+                        new = "CONFIRMED" if flags[key] else "REJECTED"
+                        changes[key] = [(n, previous.get(n), new) for (n,) in cur.fetchall()]
+                    else:
+                        changes[key] = [(n, v, None) for n, v in previous.items()]
             for key in ("exop", "var"):
                 if key in flags:
                     verdict = "CONFIRMED" if flags[key] else "REJECTED"
@@ -2187,10 +2167,11 @@ def patch_object(obj_id: int, body: ObjectPatchBody):
                 "AND exop_verdict IS NULL AND var_verdict IS NULL AND note IS NULL",
                 {"obj_id": obj_id},
             )
-            _apply_night_exop_to_events(cur, obj_id, exop_changes)
-            refresh_flags(
-                conn, [obj_id], class_multinight_kinds=DbSettings().class_multinight_kinds
-            )
+            for key in ("exop", "var"):
+                apply_night_verdict_to_events(cur, key, obj_id, changes[key])
+            if "var" in flags or sources.get("var") == "auto":
+                stamp_var_reviewed(cur, [obj_id])
+            refresh_derived(conn, [obj_id])
 
         # Handle period and status updates
         if "period" in provided:
@@ -2278,17 +2259,17 @@ def patch_detection(det_id: int, body: DetectionPatchBody):
             conn.rollback()
             raise HTTPException(status_code=404, detail="detection not found")
         columns = [d.name for d in cur.description]
-        # a transit event's verdict is its night's EXOP verdict too (Night reviews)
-        if "status" in provided and row[columns.index("kind")] == "transit":
-            sync_night_exop_from_events(
-                cur, {(row[columns.index("obj_id")], row[columns.index("night_id")])}
-            )
+        # a transit event's verdict is its night's EXOP verdict too, a variability event's its
+        # night's VAR verdict (Night reviews)
+        kind = row[columns.index("kind")]
+        pair = {(row[columns.index("obj_id")], row[columns.index("night_id")])}
+        if "status" in provided and kind == "transit":
+            sync_night_from_events(cur, "exop", pair)
+        elif "status" in provided and kind in NIGHT_VAR_KINDS:
+            sync_night_from_events(cur, "var", pair)
         # a verdict on an event changes the night's automatic evidence: re-derive the flags
         if "status" in provided:
-            refresh_flags(
-                conn, [row[columns.index("obj_id")]],
-                class_multinight_kinds=DbSettings().class_multinight_kinds,
-            )
+            refresh_derived(conn, [row[columns.index("obj_id")]])
         conn.commit()
     return _json(dict(zip(columns, row, strict=True)))
 
@@ -2320,8 +2301,8 @@ def keep_detection(det_id: int):
             raise HTTPException(
                 status_code=404, detail="per-night transit event not found"
             ) from None
-        night_reviews = sync_night_exop_from_events(cur, {(obj_id, night_id)})
-        refresh_flags(conn, [obj_id], class_multinight_kinds=DbSettings().class_multinight_kinds)
+        night_reviews = sync_night_from_events(cur, "exop", {(obj_id, night_id)})
+        refresh_derived(conn, [obj_id])
         conn.commit()
     return _json(
         {
@@ -2356,9 +2337,10 @@ def put_night_review(obj_id: int, night_id: int, body: NightReviewBody):
     """Upsert or delete a per-night review verdict.
 
     All null (and note null/empty) -> DELETE row, else INSERT ... ON CONFLICT DO UPDATE.
-    Returns {review, night: night_state dict, object: object row with updated flags/counts,
-    events_updated: det_ids of the night's transit events whose status followed a changed EXOP
-    verdict}.
+    Returns {review, night: night_state dict, object: object row with updated flags/counts and
+    period, events_updated: det_ids of the night's transit events whose status followed a changed
+    EXOP verdict, var_events_updated: det_ids of its variability events that followed a changed
+    VAR verdict}. A changed VAR verdict stamps ``object.var_reviewed_at``.
     """
     provided = body.model_dump(exclude_unset=True)
 
@@ -2390,12 +2372,11 @@ def put_night_review(obj_id: int, night_id: int, body: NightReviewBody):
             raise HTTPException(status_code=404, detail="object has no data on this night")
 
         cur.execute(
-            "SELECT exop_verdict FROM relphot.user_night_review "
+            "SELECT exop_verdict, var_verdict FROM relphot.user_night_review "
             "WHERE obj_id = %s AND night_id = %s",
             (obj_id, night_id),
         )
-        found = cur.fetchone()
-        previous_exop = found[0] if found else None
+        previous_exop, previous_var = cur.fetchone() or (None, None)
 
         # Determine action: all null (and note null/empty) -> delete, else upsert
         exop_v = provided.get("exop")
@@ -2436,10 +2417,16 @@ def put_night_review(obj_id: int, night_id: int, body: NightReviewBody):
             else:
                 review = None
 
-        # the night's EXOP verdict is the person's status on its transit events too
-        events_updated = _apply_night_exop_to_events(
-            cur, obj_id, [(night_id, previous_exop, exop_v)]
+        # the night's verdicts are the person's status on its events too: EXOP on the transit
+        # events, VAR on the variability events
+        events_updated = apply_night_verdict_to_events(
+            cur, "exop", obj_id, [(night_id, previous_exop, exop_v)]
         )
+        var_events_updated = apply_night_verdict_to_events(
+            cur, "var", obj_id, [(night_id, previous_var, var_v)]
+        )
+        if var_v != previous_var:
+            stamp_var_reviewed(cur, [obj_id])
 
         # Compute night_state for this night
         cur.execute(
@@ -2456,12 +2443,13 @@ def put_night_review(obj_id: int, night_id: int, body: NightReviewBody):
         ]
         ns = night_state(night_dets, exop_v, var_v)
 
-        refresh_flags(conn, [obj_id], class_multinight_kinds=DbSettings().class_multinight_kinds)
+        refresh_derived(conn, [obj_id])
 
         # Fetch updated object row
         cur.execute(
             "SELECT obj_id, is_exop, is_var, exop_source, var_source, class, class_source, "
-            "n_review_pending, n_nights_reviewed FROM relphot.object WHERE obj_id = %s",
+            "n_review_pending, n_nights_reviewed, period, period_source, period_err, "
+            "period_n_nights FROM relphot.object WHERE obj_id = %s",
             (obj_id,),
         )
         obj_row = cur.fetchone()
@@ -2475,6 +2463,10 @@ def put_night_review(obj_id: int, night_id: int, body: NightReviewBody):
                 "class_source": obj_row[6],
                 "n_review_pending": obj_row[7],
                 "n_nights_reviewed": obj_row[8],
+                "period": obj_row[9],
+                "period_source": obj_row[10],
+                "period_err": obj_row[11],
+                "period_n_nights": obj_row[12],
             }
         else:
             obj_data = {}
@@ -2486,6 +2478,7 @@ def put_night_review(obj_id: int, night_id: int, body: NightReviewBody):
         "night": ns,
         "object": obj_data,
         "events_updated": events_updated,
+        "var_events_updated": var_events_updated,
     })
 
 
@@ -2611,14 +2604,11 @@ def post_detections_review(body: DetectionsReviewBody):
         if anchor_id in updated:
             updated[anchor_id]["notes"] = anchor_notes
         # the events' verdicts are their nights' EXOP verdicts too (Night reviews)
-        night_reviews = sync_night_exop_from_events(
-            cur, {(row["obj_id"], row["night_id"]) for row in updated.values()}
+        night_reviews = sync_night_from_events(
+            cur, "exop", {(row["obj_id"], row["night_id"]) for row in updated.values()}
         )
         # a verdict on an event changes the night's automatic evidence: re-derive the flags
-        refresh_flags(
-            conn, sorted({row["obj_id"] for row in updated.values()} | {anchor_obj}),
-            class_multinight_kinds=DbSettings().class_multinight_kinds,
-        )
+        refresh_derived(conn, sorted({row["obj_id"] for row in updated.values()} | {anchor_obj}))
         conn.commit()
     rows = [updated[j] for j in sorted(updated)]
     for row in rows:

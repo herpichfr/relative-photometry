@@ -41,6 +41,24 @@ Status: agreed with the user 2026-09-28. This file is the spec for `relphot db` 
   of the person's or a CONFIRMED/REJECTED event (filter `user_reviewed`). `object.status` / `notes` are
   informational and never change the class. Since the BLS PERIOD branch requires `is_exop`, gating 'bls'
   out of CLASS also removes it from the PERIOD 'BLS' source until `class_multinight_kinds` includes it.
+- One verdict, two views (schema v15 for VAR). A night's EXOP verdict and the `status` of that object's
+  ACTIVE (`superseded_by IS NULL`) per-night `transit` events on it are one value; so are its VAR verdict and the
+  status of its per-night variability events (`objflags.NIGHT_VAR_KINDS`; only `variable` is stored per night, the
+  other kinds belong to a multi-night run). Every write keeps them equal, in its own transaction: events -> night
+  is CONFIRMED if any event is CONFIRMED, else REJECTED if all are REJECTED, else no verdict (`night_verdict`);
+  night -> events is REJECTED rejects all, CONFIRMED confirms the not-rejected ones (all if all were rejected),
+  clearing resets the events that carried the cleared verdict (`plan_night_to_events`). The writes are `PUT` of a
+  night review, the `PATCH /api/object` shorthands, `PATCH /api/detection` (one event; for EXOP also the bulk
+  `POST /api/detections/review` and "keep this") and the worker's RERUN event. A night with no event of the kind
+  keeps its verdict on its own; the note is never mirrored. A night reload keeps the reviews and re-attaches the
+  saved statuses by object and kind; a new variability event of a night with a VAR verdict then takes the verdict.
+  `migration 015` brought the stored rows into agreement, night -> events (what the person set).
+  After a web write that changes a flag the object's class and period are re-derived at once
+  (`objperiod.refresh_derived`: `refresh_flags` and `refresh_period`; the web cannot import `relphot.db`, which
+  needs pandas, and its role may only write those columns), and a VAR verdict also sets `object.var_reviewed_at`.
+  `relphot db analyze` (no `--all`) re-targets an object whose `var_reviewed_at` is newer than its oldest
+  periodogram, so its LS + Fourier period estimate and the `VARIABILITY` check of its nights are redone once
+  (the fit writes new periodograms; it is not retried until the verdict changes again or new data arrive).
 - The per-night search no longer drops a transit event because the star is also variable (or a known
   variable of a disqualifying type): the event stays a candidate and carries the informational
   `ON_VARIABLE` flag (it never changes the tier). TOO_DEEP events still route to variables.
@@ -125,6 +143,7 @@ default true). On T80S 20251104-06 the cut keeps ~97 % of stars.
   is_exop bool not null default false, is_var bool not null default false,
   exop_source text check in ('auto','manual'), var_source text check in ('auto','manual'),
   n_review_pending int not null default 0, n_nights_reviewed int not null default 0 /* see CLASS rules */,
+  var_reviewed_at timestamptz /* schema v15: a person's VAR verdict last set / changed / cleared */,
   period float8 /* days */, period_source text, period_err float8, period_n_nights int,
   duration_lower_limit bool /* duration_h is a minimum: the best transit is incomplete */,
   known bool, source_db text, known_name text, known_type text, known_period float8,
@@ -248,7 +267,8 @@ default true). On T80S 20251104-06 the cut keeps ~97 % of stars.
 - `relphot db reprocess [--once | --watch] [--poll-seconds 60]` — the worker for the user-guided requests
   (owner role, on the host): `--watch` LISTENs on `relphot_reprocess` with a poll fallback until SIGTERM;
   deployed as the user unit `deploy/systemd/relphotdb-worker.service` (`deploy/install.sh worker`).
-- PERIOD priority: manual > literature period (period_err = catalogue error) > the object's latest
+- PERIOD priority (`relphot.objperiod.refresh_period`; a manual period, with its error, is left untouched):
+  manual > literature period (period_err = catalogue error) > the object's latest
   `method = 'LS'` `period_estimate` (most nights, then latest; not a user-guided nor a `long_period_needs_tie`
   one) with FAP <= `db.ls_fap_threshold` (a significance gate,
   not a precision gate; period_err and period_n_nights from it) > combined BLS (planet host, depth_snr >=
@@ -292,9 +312,10 @@ default true). On T80S 20251104-06 the cut keeps ~97 % of stars.
   `user_night_review`. The object-level edit endpoint `PATCH /api/object/{id}` with `is_exop` / `is_var`
   is a shorthand that upserts CONFIRMED/REJECTED verdicts on all nights the object currently has data for;
   `exop_source` / `var_source` = 'auto' resets those verdicts to NULL on all nights. Per-night edits
-  use `PUT /api/object/{id}/night/{night_id}/review` to set verdicts directly; literature (known
-  planets/variables) always counts and cannot be removed by a verdict. Verdicts are re-evaluated by
-  `refresh_flags`, and `class` / `class_source` are re-derived. The advanced SQL box reads the new
+  use `PUT /api/object/{id}/night/{night_id}/review` to set verdicts directly (its response also lists the
+  night's transit and variable detections set to match, `events_updated` / `var_events_updated`); literature
+  (known planets/variables) always counts and cannot be removed by a verdict. Verdicts are re-evaluated by
+  `refresh_flags`, and `class` / `class_source` and the period are re-derived at once (see "One verdict, two views"). The advanced SQL box reads the new
   tables (`relphot_ro`).
 
 ## Loose nights of a multi-night run (schema v10)
@@ -414,18 +435,30 @@ changed rows are written, so a re-run is idempotent and a reason goes exactly wh
 UNCONFIRMED 31, CONFIRMED 0 of 2).
 
 A fourth rule, `VARIABILITY` (`relphot.dip_variability`, `coincidence.variability_reasons`; not a shape rule: it needs
-no `transit_shape` row), rejects a search event when the star's CATALOGUE period explains the dip. Eligible: the
-object has a `catalog_match` row outside `PLANET_CATALOGS` with `period > 0` (a VSX `EP` type is ignored) and NO row in
-`PLANET_CATALOGS` (a known planet host is never judged: its period is a transit period); the period is that of the
-nearest such row, as catalogued (no refinement; `period_err`, else 1e-4 P, widens the repeat test). It fires on the
+no `transit_shape` row), rejects a search event when the star's period explains the dip. Eligible: a star with a
+period and NO row in `PLANET_CATALOGS` and none of VSX type `EP` (a known planet host is never judged: its period is
+a transit period, so neither its catalogue period nor a fitted one is used). The period, in this priority: (1) the
+CATALOGUE period, that of the nearest `catalog_match` row outside `PLANET_CATALOGS` with `period > 0` (a VSX `EP`
+type is ignored), as catalogued (no refinement; `period_err`, else 1e-4 P, widens the repeat test); for a star a person
+confirmed as a variable (`var_verdict = 'CONFIRMED'` on some night), without a catalogue period, (2) `object.period`
+when `period_source = 'manual'`, else (3) the object's best `method = 'LS'` `period_estimate` (most nights, then latest;
+not `long_period_needs_tie`) with `fap <= db.ls_fap_threshold`, with its `period_err`. A period of kind (2) or (3) is
+measured and its harmonic unchecked: an LS peak of an eclipsing binary is often half the orbital period. The repeat test
+already covers that (multiples of P contain every multiple of 2P and every odd multiple of P), the phase test does not
+(folded at P/2 the primary and the empty half cycle share a phase: half a dip), so for kind (2) and (3) only the phase
+test is also tried at 2P (`variability_verdict(try_double=True)`); a catalogue period is used as catalogued. The thresholds
+and the behaviour for a catalogue period are unchanged. It fires on the
 event's own `tc_bjd_tdb` / `duration_h` when either test does: PHASE (the object's other nights, each with >= 8
 epochs after the spike clip, folded at P with one free offset per night, cover >= `db.auto_var_phase_cov_min` = 0.8
 of the in-window epochs, predict >= `db.auto_var_phase_ratio_min` = 0.7 of the observed depth and beat a flat baseline
 in the window) or REPEAT (>= 1 other search event of the object, on another night, at n P or odd n P/2 from this one
 with Poisson-binomial chance probability <= `db.auto_var_repeat_p_max` = 0.01). An event night with fewer than 12
-epochs is not judged. The reason names the test(s) with their numbers (`variability: the catalogue period P=... d
-(<catalog>) predicts this dip from N other nights folded (predicted/observed depth ..., phase coverage ... %)` and/or
-`... the dip repeats at multiples of the catalogue period ...: k other events at n*P (or odd n*P/2), chance p=...`).
+epochs is not judged. The reason names the test(s) with their numbers and where the period comes from (`variability: the
+catalogue period P=... d (<catalog>) predicts this dip from N other nights folded (predicted/observed depth ...,
+phase coverage ... %)` and/or `... the dip repeats at multiples of the catalogue period ...: k other events at n*P (or
+odd n*P/2), chance p=...`; for the other origins `the fitted LS period P=... d (13 nights)` or `the manual period
+P=... d`, with `twice ` in front when the fold at 2P fired). A star a person has not confirmed is judged only by
+a catalogue period, so confirming it as a variable and re-running `relphot db analyze` is what turns the rule on for it.
 Prototype measurement on the live DB (2265 search events): 15 events fire (14 ECL, 1 RR), none of the stars without a
 literature period.
 

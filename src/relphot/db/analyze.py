@@ -30,8 +30,9 @@ For each object needing analysis, :func:`analyze` deletes its existing
   the whole night is re-judged from the stored shapes (not only the target objects'), events
   with too many look-alikes on the night (coincidence), whose fit excluded the only data beyond
   their search box on one side (EDGE_OUTLIER), with no depth (NO_DIP) or no measured baseline
-  (NO_BASELINE) or whose star's catalogue period explains the dip (VARIABILITY, no period of a
-  planet host is ever used) get ``detection.auto_status = 'REJECTED'`` and a reason naming every
+  (NO_BASELINE) or whose star's period explains the dip (VARIABILITY: the catalogue period, else
+  the period of a star a person confirmed as a variable; no period of a planet host is ever
+  used) get ``detection.auto_status = 'REJECTED'`` and a reason naming every
   rule that fired (the person's ``status`` is never touched) and the objects whose automatic
   verdict changed are refreshed;
 - once the coincidence check is done, the repeated-event families of
@@ -54,6 +55,14 @@ For each object needing analysis, :func:`analyze` deletes its existing
   the cycles spanned and, for >= 2 nights, the alias / next-peak candidate periods.
   The same code makes the user-guided ``'LS-guided'`` estimates of
   :mod:`relphot.db.reprocess`.
+
+Without ``--all`` an object is analysed when it has no periodogram yet, when new data arrived
+(``object.data_updated_at``) or when a person's VAR verdict of it was set, changed or cleared
+(``object.var_reviewed_at``, stamped by the web) since its oldest periodogram. Analysing it writes
+new periodograms, so the retry after a verdict happens once: a later run leaves the object alone
+until the verdict changes again or new data arrive. A confirmed variable gets its period estimate
+this way (``is_var`` is derived first), and the VARIABILITY check of its nights runs after the
+chunks.
 
 A night the multi-night run that ties an object ties only loosely (``mn_run.loose_night_ids``;
 see :func:`relphot.multinight.tie_loose_nights`) takes part in the variability work (per-night
@@ -192,7 +201,8 @@ def _select_target_obj_ids(
     conn: psycopg.Connection, *, all_candidates: bool, obj_ids: Sequence[int] | None
 ) -> list[int]:
     """Object ids to analyse: ``obj_ids`` verbatim, else every candidate (``all_candidates``),
-    else only dirty candidates (no periodogram row, or touched since the oldest one)."""
+    else only dirty candidates: no periodogram row, or new data (``data_updated_at``) or a
+    person's VAR verdict (``var_reviewed_at``) since the oldest one."""
     if obj_ids is not None:
         return list(obj_ids)
 
@@ -209,6 +219,10 @@ def _select_target_obj_ids(
               AND (
                   NOT EXISTS (SELECT 1 FROM relphot.periodogram p WHERE p.obj_id = o.obj_id)
                   OR o.data_updated_at > (
+                      SELECT MIN(p.computed_at) FROM relphot.periodogram p
+                      WHERE p.obj_id = o.obj_id
+                  )
+                  OR o.var_reviewed_at > (
                       SELECT MIN(p.computed_at) FROM relphot.periodogram p
                       WHERE p.obj_id = o.obj_id
                   )
@@ -1649,8 +1663,8 @@ def analyze(
     ``obj_ids`` (given verbatim) takes priority over ``all_candidates``
     (every planet-host/variable/detected object) over the default (only
     those with no periodogram row, or touched since the oldest one --
-    see :mod:`relphot.db.analyze`'s module docstring). ``workers`` is the
-    number of :class:`~concurrent.futures.ProcessPoolExecutor` worker
+    new data or a person's VAR verdict; see :mod:`relphot.db.analyze`'s module docstring).
+    ``workers`` is the number of :class:`~concurrent.futures.ProcessPoolExecutor` worker
     processes (default: ``os.cpu_count()``); ``1`` runs everything in this
     process. Work is committed one chunk of ``chunk_size`` objects at a
     time, so an interrupted run keeps every chunk already committed. Afterwards the
