@@ -14,10 +14,13 @@ survive the reload); a new night is always evaluated automatically. The night's
 detections are deleted, but a person's ``status``/``notes`` on them are saved first and
 re-attached to the matching new detection (or, when none matches, kept in
 ``relphot.detection_review_orphan``); an object with user_night_review rows is never
-dropped as an orphan. A transit detection whose flags include EDGE or PARTIAL is stored
-with ``duration_lower_limit`` set (its duration is only a minimum). Only ``origin = 'search'``
-detections are deleted and re-created: a detection a person created by reprocessing
-(``origin = 'user'``, see :mod:`relphot.db.reprocess`) survives a reload.
+dropped as an orphan. A night's verdict is the status of its active events too
+(:mod:`relphot.objflags`): after the re-attach and the supersede links, a night whose
+active events no longer say its EXOP or VAR verdict (a new event no saved review reached)
+has them set to it, as the web would. A transit detection whose flags include EDGE or
+PARTIAL is stored with ``duration_lower_limit`` set (its duration is only a minimum). Only
+``origin = 'search'`` detections are deleted and re-created: a detection a person created
+by reprocessing (``origin = 'user'``, see :mod:`relphot.db.reprocess`) survives a reload.
 
 ``night.zp`` / ``zp_source``: the median Gaia ``ZPABS`` of the kept frames (``'gaia'``); without
 one, the telescope's measured zero point in ``settings.db.telescope_zp`` (``'measured'``; T80S
@@ -50,6 +53,7 @@ from psycopg.types.json import Jsonb
 from relphot.config import DbSettings, Settings
 from relphot.db.refresh import refresh_objects
 from relphot.exceptions import NightLoadError
+from relphot.objflags import apply_night_verdict_to_events, events_of_night, night_verdict
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +305,36 @@ def _restore_detection_reviews(
             )
             n_orphaned += 1
     return n_restored, n_orphaned
+
+
+def _align_night_events(cur: psycopg.Cursor, night_id: int) -> int:
+    """Set the reloaded night's events to the night's EXOP and VAR verdicts where they disagree.
+
+    A night's verdict and the status of its active events of that flag (transit for EXOP, the
+    variability kinds for VAR) are one value (:func:`relphot.objflags.night_verdict`). The saved
+    statuses are re-attached by object and kind or centre time, so an event the reload created that
+    none of them reached can leave the events saying something other than the verdict: a REJECTED
+    night with a new open event, or a CONFIRMED night whose confirmed event was not found again.
+    Only such a night is touched; its events take the verdict as they would in the web (a person's
+    rejection of another event stands). A CONFIRMED night that still has a confirmed event keeps its
+    other events as they are. Runs after the supersede links are restored, so only the active events
+    take part. Returns the number of events set.
+    """
+    n_set = 0
+    for flag in ("exop", "var"):
+        cur.execute(
+            f"SELECT obj_id, {flag}_verdict FROM relphot.user_night_review "
+            f"WHERE night_id = %s AND {flag}_verdict IS NOT NULL ORDER BY obj_id",
+            (night_id,),
+        )
+        for obj_id, verdict in cur.fetchall():
+            events = events_of_night(cur, flag, obj_id, night_id)
+            if not events or night_verdict([status for _, status in events]) == verdict:
+                continue
+            n_set += len(
+                apply_night_verdict_to_events(cur, flag, obj_id, [(night_id, None, verdict)])
+            )
+    return n_set
 
 
 def _restore_supersede_links(
@@ -980,6 +1014,7 @@ def load_night(
                 _restore_detection_reviews(cur, night_id, saved_reviews)
             if saved_links:
                 _restore_supersede_links(cur, night_id, saved_links)
+            _align_night_events(cur, night_id)
 
             # --- drop objects this reload (or a prior one) left with no star_night, except
             # those a person has touched: any manual flag or period, a status, notes, a

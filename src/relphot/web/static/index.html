@@ -365,7 +365,10 @@
       always counts. The EXOP verdict and the status of the night's transit events are one and the
       same: REJECTED rejects all of them, CONFIRMED confirms the open ones, blank resets the events
       that carried the verdict; a REJECT ALL / CONFIRM ALL in the similar-events window shows here
-      as the EXOP verdict of each affected object and night. VAR and the note are separate.</div>
+      as the EXOP verdict of each affected object and night. The VAR verdict and the status of the
+      night's variable detections (Detections table) are one and the same in the same way. Saving
+      a verdict also re-derives the object's class and period at once; a VAR verdict makes the next
+      <code>relphot db analyze</code> fit its period again. The note is separate.</div>
     <div id="night-review-summary" class="note"></div>
     <div id="night-reviews-scroll" class="table-scroll">
       <table id="detail-night-reviews">

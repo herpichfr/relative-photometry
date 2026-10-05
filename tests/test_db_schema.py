@@ -150,8 +150,8 @@ def test_migration_004_from_v3_maps_class_to_flags(test_conn) -> None:
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
-    assert current_version(test_conn) == 14
+    assert init_schema(test_conn) == [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    assert current_version(test_conn) == 15
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -285,7 +285,7 @@ def test_migration_005_verify_status_backfill_and_check(test_conn) -> None:
             )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    assert init_schema(test_conn) == [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -308,7 +308,7 @@ def test_migration_007_night_zero_point_defaults_existing_nights_to_assumed(test
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [7, 8, 9, 10, 11, 12, 13, 14]
+    assert init_schema(test_conn) == [7, 8, 9, 10, 11, 12, 13, 14, 15]
 
     with test_conn.cursor() as cur:
         cur.execute("SELECT zp, zp_source FROM relphot.night")
@@ -335,7 +335,7 @@ def test_migration_008_night_zero_point_source_accepts_measured(test_conn) -> No
         cur.execute("UPDATE relphot.night SET zp_source = 'measured'")
     test_conn.rollback()
 
-    assert init_schema(test_conn) == [8, 9, 10, 11, 12, 13, 14]
+    assert init_schema(test_conn) == [8, 9, 10, 11, 12, 13, 14, 15]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -376,7 +376,7 @@ def test_migration_009_coincidence_columns_and_table_from_v8(test_conn) -> None:
         (det_id,) = cur.fetchone()
     test_conn.commit()
 
-    assert init_schema(test_conn) == [9, 10, 11, 12, 13, 14]
+    assert init_schema(test_conn) == [9, 10, 11, 12, 13, 14, 15]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -475,8 +475,8 @@ def test_migration_006_guided_reprocessing_schema_from_v5(test_conn) -> None:
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [6, 7, 8, 9, 10, 11, 12, 13, 14]
-    assert current_version(test_conn) == 14
+    assert init_schema(test_conn) == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    assert current_version(test_conn) == 15
 
     with test_conn.cursor() as cur:
         # existing rows: searches' detections, no inflation information, no new estimate info
@@ -570,7 +570,7 @@ def test_migration_006_user_night_review_from_v5_backfills_object_level_flags(te
                 )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [6, 7, 8, 9, 10, 11, 12, 13, 14]
+    assert init_schema(test_conn) == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -799,7 +799,7 @@ def test_migration_010_loose_night_ids_from_v9(test_conn) -> None:
             (["a", "b"],),
         )
     test_conn.commit()
-    assert init_schema(test_conn) == [10, 11, 12, 13, 14]
+    assert init_schema(test_conn) == [10, 11, 12, 13, 14, 15]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -841,7 +841,7 @@ def test_migration_011_members_from_v10(test_conn) -> None:
         (obj_id,) = cur.fetchone()
     test_conn.commit()
 
-    assert init_schema(test_conn) == [11, 12, 13, 14]
+    assert init_schema(test_conn) == [11, 12, 13, 14, 15]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -994,8 +994,8 @@ def test_migration_011_members_from_v10(test_conn) -> None:
 def test_migration_012_repeat_events_from_v11(test_conn) -> None:
     _apply_up_to(test_conn, 11)
     test_conn.commit()
-    assert init_schema(test_conn) == [12, 13, 14]
-    assert current_version(test_conn) == 14
+    assert init_schema(test_conn) == [12, 13, 14, 15]
+    assert current_version(test_conn) == 15
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -1135,8 +1135,8 @@ def test_migration_013_supersede_from_v12(test_conn) -> None:
         det_ids = [row[0] for row in cur.fetchall()]
     test_conn.commit()
 
-    assert init_schema(test_conn) == [13, 14]
-    assert current_version(test_conn) == 14
+    assert init_schema(test_conn) == [13, 14, 15]
+    assert current_version(test_conn) == 15
 
     with test_conn.cursor() as cur:
         # no row is linked by the migration
@@ -1188,8 +1188,8 @@ def test_migration_014_edge_clip_columns_from_v13(test_conn) -> None:
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [14]
-    assert current_version(test_conn) == 14
+    assert init_schema(test_conn) == [14, 15]
+    assert current_version(test_conn) == 15
 
     with test_conn.cursor() as cur:
         # an existing shape row keeps its values; the new columns are NULL until re-analysed
@@ -1205,3 +1205,128 @@ def test_migration_014_edge_clip_columns_from_v13(test_conn) -> None:
         cur.execute("SELECT edge_clip_bjd, edge_adjacent, n_outside FROM relphot.transit_shape")
         assert cur.fetchone() == ([2460000.25, 2460000.75], True, 3)
     test_conn.commit()
+
+
+def test_migration_015_var_verdict_and_events_agree_and_var_reviewed_at_from_v14(test_conn) -> None:
+    _apply_up_to(test_conn, 14)
+    test_conn.commit()
+    with test_conn.cursor() as cur:
+        nights = []
+        for k in range(3):
+            cur.execute(
+                "INSERT INTO relphot.night (telescope, night_date, label, source_dir) "
+                "VALUES ('T80S', %s, %s, %s) RETURNING night_id",
+                (f"2025-01-0{k + 1}", f"n{k}", f"/tmp/n{k}"),
+            )
+            nights.append(cur.fetchone()[0])
+        n1, n2, n3 = nights
+
+        def obj(name: str) -> int:
+            cur.execute(
+                "INSERT INTO relphot.object (name, ra, dec) VALUES (%s, 0, 0) RETURNING obj_id",
+                (name,),
+            )
+            return cur.fetchone()[0]
+
+        def event(obj_id: int, night_id: int, status: str, kind: str = "variable") -> int:
+            cur.execute(
+                "INSERT INTO relphot.detection (obj_id, night_id, kind, status) "
+                "VALUES (%s, %s, %s, %s) RETURNING det_id",
+                (obj_id, night_id, kind, status),
+            )
+            return cur.fetchone()[0]
+
+        def review(obj_id: int, night_id: int, exop, var, at: str) -> None:
+            cur.execute(
+                "INSERT INTO relphot.user_night_review "
+                "(obj_id, night_id, exop_verdict, var_verdict, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (obj_id, night_id, exop, var, at),
+            )
+
+        # A: a CONFIRMED night: the open event is confirmed, a person's rejection stands
+        a = obj("A")
+        a_open, a_rej = event(a, n1, "UNCONFIRMED"), event(a, n1, "REJECTED")
+        review(a, n1, None, "CONFIRMED", "2025-03-01 10:00+00")
+        review(a, n2, None, "CONFIRMED", "2025-03-02 10:00+00")  # no event on that night
+        # B: a REJECTED night rejects every event, even a CONFIRMED one
+        b = obj("B")
+        b_open, b_conf = event(b, n1, "UNCONFIRMED"), event(b, n1, "CONFIRMED")
+        review(b, n1, None, "REJECTED", "2025-03-03 10:00+00")
+        # C: every event was rejected: CONFIRMED confirms them all
+        c = obj("C")
+        c_rej = event(c, n1, "REJECTED")
+        review(c, n1, "REJECTED", "CONFIRMED", "2025-03-04 10:00+00")
+        # D: no verdict on the night, the events carry one
+        d = obj("D")
+        d_conf, d_open = event(d, n1, "CONFIRMED"), event(d, n1, "UNCONFIRMED")
+        d_rej = event(d, n2, "REJECTED")
+        d_mixed = [event(d, n3, "REJECTED"), event(d, n3, "UNCONFIRMED")]
+        # F: only an EXOP verdict, and an open variability event: nothing to do
+        f = obj("F")
+        f_open = event(f, n1, "UNCONFIRMED")
+        review(f, n1, "CONFIRMED", None, "2025-03-05 10:00+00")
+        # G: a multi-night event (no night) and a variability event of an object with a review
+        # row on another night
+        g = obj("G")
+        cur.execute(
+            "INSERT INTO relphot.mn_run (stem, loaded_at) VALUES ('mn', now()) RETURNING mn_run_id"
+        )
+        (mn_run_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.detection (obj_id, mn_run_id, kind, status) "
+            "VALUES (%s, %s, 'internight', 'REJECTED') RETURNING det_id",
+            (g, mn_run_id),
+        )
+        (g_mn,) = cur.fetchone()
+    test_conn.commit()
+
+    assert init_schema(test_conn) == [15]
+
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT det_id, status FROM relphot.detection")
+        status = dict(cur.fetchall())
+        cur.execute(
+            "SELECT obj_id, night_id, exop_verdict, var_verdict FROM relphot.user_night_review "
+            "ORDER BY obj_id, night_id"
+        )
+        reviews = cur.fetchall()
+        cur.execute(
+            "SELECT name, var_reviewed_at FROM relphot.object ORDER BY name",
+        )
+        stamps = dict(cur.fetchall())
+    # night -> events
+    assert (status[a_open], status[a_rej]) == ("CONFIRMED", "REJECTED")
+    assert (status[b_open], status[b_conf]) == ("REJECTED", "REJECTED")
+    assert status[c_rej] == "CONFIRMED"
+    assert status[f_open] == "UNCONFIRMED"
+    assert status[g_mn] == "REJECTED"  # a multi-night event is not a night's
+    # events -> night, only where the night had no VAR verdict
+    assert reviews == [
+        (a, n1, None, "CONFIRMED"), (a, n2, None, "CONFIRMED"),
+        (b, n1, None, "REJECTED"),
+        (c, n1, "REJECTED", "CONFIRMED"),
+        (d, n1, None, "CONFIRMED"), (d, n2, None, "REJECTED"),
+        (f, n1, "CONFIRMED", None),
+    ]
+    assert [status[i] for i in (d_conf, d_open, d_rej)] == ["CONFIRMED", "UNCONFIRMED", "REJECTED"]
+    assert [status[i] for i in d_mixed] == ["REJECTED", "UNCONFIRMED"]
+    # var_reviewed_at: when the person last set a VAR verdict of the object (D's are the
+    # migration's own: now)
+    assert stamps["A"].isoformat().startswith("2025-03-02T10:00")
+    assert stamps["B"].isoformat().startswith("2025-03-03T10:00")
+    assert stamps["C"].isoformat().startswith("2025-03-04T10:00")
+    assert stamps["D"] is not None and stamps["D"].year >= 2026
+    assert stamps["F"] is None and stamps["G"] is None
+
+    # the web role may stamp it and nothing else of the kind
+    owner_dsn = _test_dsn()
+    web_password = os.environ.get("RELPHOT_WEB_PASSWORD") or read_env_value(
+        default_env_path(), "RELPHOT_WEB_PASSWORD"
+    )
+    if web_password:
+        web_dsn = re.sub(r"//[^:]+:[^@]+@", f"//relphot_web:{web_password}@", owner_dsn)
+        with psycopg.connect(web_dsn, autocommit=True) as web, web.cursor() as cur:
+            cur.execute("UPDATE relphot.object SET var_reviewed_at = now() WHERE obj_id = %s", (a,))
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                cur.execute("UPDATE relphot.object SET n_nights = 1 WHERE obj_id = %s", (a,))

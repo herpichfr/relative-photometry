@@ -1,7 +1,8 @@
 """Is a per-night transit dip the star's own variability? (``relphot db analyze``)
 
 The two period-based dip tests of :mod:`relphot.db.coincidence`'s ``VARIABILITY`` rule, for a star
-whose CATALOGUE period is known. Pure numpy/scipy, no database. Every light curve is the plain
+whose period is known: its CATALOGUE period, or, for a star a person confirmed as a variable, a
+period measured from the data. Pure numpy/scipy, no database. Every light curve is the plain
 arrays of ONE night: ``t`` BJD_TDB (days), ``flux``, ``flux_err``; :func:`prep_lc` sorts it,
 normalises it to its median and drops isolated single-epoch spikes. Depth > 0 is a dimming;
 durations are in hours at the interface and days inside.
@@ -17,6 +18,13 @@ The period is used as given (no refinement): a catalogue period is precise enoug
 nights. Measured on the live database (2265 search events) this union of the two tests flags 15
 events of stars with a literature period (14 eclipsing, 1 RR Lyrae) and none of the stars
 without one.
+
+A measured period of an eclipsing binary is often half the orbital one (the periodogram peaks at
+the spacing of the eclipses). The repeat test already covers that: its multiples of ``P`` contain
+every multiple of ``2 P`` and every odd multiple of ``P``. The phase test does not: folded at ``P``
+the primary and the secondary eclipse land on one phase and the predicted dip is their mean. So
+``variability_verdict(..., try_double=True)`` also folds at ``2 P`` when the fold at ``P`` does not
+fire; it is for a period that is not a catalogue period, whose harmonic nobody checked.
 """
 
 from __future__ import annotations
@@ -333,8 +341,9 @@ def repeat_test(tc, dur_h, other_tc, other_dur_h, P, sigma_P):
 class VariabilityVerdict:
     """What :func:`variability_verdict` found for one event: both tests and whether each fired.
 
-    ``cov`` / ``ratio`` / ``n_nights`` are the phase test's (NaN / 0 when it could not run),
-    ``n_match`` / ``p_tail`` the repeat test's (``p_tail`` 1 without a match).
+    ``cov`` / ``ratio`` / ``n_nights`` are the phase test's (NaN / 0 when it could not run; those of
+    the fold at twice the period when ``phase_factor`` is 2), ``n_match`` / ``p_tail`` the repeat
+    test's (``p_tail`` 1 without a match).
     """
 
     phase: bool = False
@@ -344,6 +353,8 @@ class VariabilityVerdict:
     ratio: float = float("nan")
     n_match: int = 0
     p_tail: float = 1.0
+    #: 2 when the phase test fired only on the fold at twice the period (``try_double``), else 1
+    phase_factor: int = 1
 
     @property
     def fired(self) -> bool:
@@ -361,6 +372,7 @@ def variability_verdict(
     period: float,
     period_err: float | None = None,
     settings: DbSettings | None = None,
+    try_double: bool = False,
 ) -> VariabilityVerdict:
     """Both dip tests of one event at the catalogue ``period`` (module docstring).
 
@@ -374,7 +386,9 @@ def variability_verdict(
     ``auto_var_phase_cov_min`` of the in-window epochs, predicts at least
     ``auto_var_phase_ratio_min`` of the observed depth and beats a flat baseline in the event
     window (chi2); the repeat test iff >= 1 other event matches the ephemeris and the chance
-    probability of that many matches is at most ``auto_var_repeat_p_max``.
+    probability of that many matches is at most ``auto_var_repeat_p_max``. ``try_double`` adds a
+    second phase test at ``2 * period`` when the first does not fire (module docstring; the repeat
+    test at ``period`` already covers ``2 * period``); ``phase_factor`` says which one fired.
     """
     s = settings if settings is not None else DbSettings()
     verdict = VariabilityVerdict()
@@ -389,14 +403,24 @@ def variability_verdict(
         if to.size >= MIN_OTHER_EPOCHS:
             others.append((to, yo, eo))
     verdict.n_nights = len(others)
-    if others:
-        r = phase_pred_test(t, y, e, tc, dur_h, others, period)
-        verdict.cov, verdict.ratio = r["cov"], r["ratio"]
-        verdict.phase = bool(
+
+    def phase_fires(r: dict) -> bool:
+        return bool(
             r["cov"] >= s.auto_var_phase_cov_min
             and r["ratio"] >= s.auto_var_phase_ratio_min
             and r["chi2_pred"] <= r["chi2_flat"]
         )
+
+    if others:
+        r = phase_pred_test(t, y, e, tc, dur_h, others, period)
+        verdict.cov, verdict.ratio = r["cov"], r["ratio"]
+        verdict.phase = phase_fires(r)
+        if try_double and not verdict.phase:
+            r2 = phase_pred_test(t, y, e, tc, dur_h, others, 2.0 * period)
+            if phase_fires(r2):
+                verdict.cov, verdict.ratio = r2["cov"], r2["ratio"]
+                verdict.phase = True
+                verdict.phase_factor = 2
     sigma = period_err if period_err and np.isfinite(period_err) else 1e-4 * period
     q = repeat_test(tc, dur_h, other_tc, other_dur_h, period, sigma)
     verdict.n_match = int(q["n_match"])

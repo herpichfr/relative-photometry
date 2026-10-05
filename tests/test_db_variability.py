@@ -345,3 +345,274 @@ def test_analyze_applies_the_rule_and_reports_it(test_conn) -> None:
     again = analyze(test_conn, obj_ids=[obj_id], settings=Settings(), workers=1)
     assert (again.n_variability, again.n_auto_rejected) == (1, 1)
     assert _detection(test_conn, det_id) == (status, auto, reason)
+
+
+# --------------------------------------------------------------------------
+# a star a person confirmed as a variable, without a catalogue period
+# --------------------------------------------------------------------------
+
+
+def _confirm_var(conn, obj_id: int, night_id: int, verdict: str | None = "CONFIRMED") -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.user_night_review (obj_id, night_id, var_verdict, exop_verdict) "
+            "VALUES (%s, %s, %s, %s)",
+            (obj_id, night_id, verdict, "REJECTED" if verdict is None else None),
+        )
+    conn.commit()
+
+
+def _estimate(conn, obj_id: int, period: float, *, n_nights: int = 4, fap: float | None = 1e-6,
+              err: float | None = None, method: str = "LS", verify_status: str = "no_literature",
+              night_ids: list[int] | None = None) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.period_estimate (obj_id, computed_at, method, input, night_ids, "
+            "n_nights, period, period_err, fap, verify_status) "
+            "VALUES (%s, now(), %s, 'night', %s, %s, %s, %s, %s, %s)",
+            (obj_id, method, night_ids or list(range(n_nights)), n_nights, period, err, fap,
+             verify_status),
+        )
+    conn.commit()
+
+
+def _manual(conn, obj_id: int, period: float, source: str = "manual") -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE relphot.object SET period = %s, period_source = %s WHERE obj_id = %s",
+            (period, source, obj_id),
+        )
+    conn.commit()
+
+
+# a period that neither explains the dip nor does its double (2 * 0.77 is no multiple of PERIOD)
+WRONG = 0.77
+
+
+def _more_nights(conn, n: int = 5) -> list[int]:
+    """``n`` further nights for a second star in the same test."""
+    return [_night(conn, f"2025012{k + 1}", frames=False) for k in range(n)]
+
+
+def _judged(conn, nights, det) -> tuple[str | None, str | None]:
+    """``(auto_status, auto_reason)`` of the event after the verdict pass."""
+    update_auto_verdicts(conn, nights)
+    conn.commit()
+    _status, auto, reason = _detection(conn, det)
+    return auto, reason
+
+
+def test_a_confirmed_variable_is_judged_by_its_fitted_ls_period(test_conn) -> None:
+    nights = _nights(test_conn)
+    obj, det = _binary(test_conn, nights, "confirmed ls", period=None)
+    _estimate(test_conn, obj, PERIOD, n_nights=13)
+    # nobody confirmed it: the star is not judged, whatever its estimates say
+    assert update_auto_verdicts(test_conn, nights).n_variability == 0
+    _confirm_var(test_conn, obj, nights[1])
+
+    report = update_auto_verdicts(test_conn, nights)
+    test_conn.commit()
+    status, auto, reason = _detection(test_conn, det)
+    assert (status, auto) == (None, "REJECTED")
+    assert reason.startswith(
+        "variability: the fitted LS period P=0.6000 d (13 nights) predicts this dip from 4 other "
+        "nights folded (predicted/observed depth "
+    )
+    assert reason.endswith(", phase coverage 100 %)") and "catalogue" not in reason
+    assert report.n_variability == 1 and report.changed_obj_ids == [obj]
+
+
+def test_a_confirmed_variable_is_judged_by_the_manual_period_before_its_ls_estimate(
+    test_conn,
+) -> None:
+    nights = _nights(test_conn)
+    obj, det = _binary(test_conn, nights, "confirmed manual", period=None)
+    _confirm_var(test_conn, obj, nights[2])
+    _estimate(test_conn, obj, WRONG)  # a wrong estimate: not what the person entered
+    _manual(test_conn, obj, PERIOD)
+    auto, reason = _judged(test_conn, nights, det)
+    assert auto == "REJECTED"
+    assert reason.startswith("variability: the manual period P=0.6000 d predicts this dip from 4 ")
+    # a period that is only the pipeline's own (source LS, BLS, ...) is not a person's: the
+    # estimate decides, and it is wrong
+    _manual(test_conn, obj, PERIOD, source="LS")
+    assert _judged(test_conn, nights, det) == (None, None)
+
+
+def test_the_catalogue_period_comes_before_a_manual_or_fitted_one(test_conn) -> None:
+    nights = _nights(test_conn)
+    obj, det = _binary(test_conn, nights, "catalogue first")  # a right catalogue period
+    _confirm_var(test_conn, obj, nights[1])
+    _manual(test_conn, obj, WRONG)
+    _estimate(test_conn, obj, WRONG)
+    auto, reason = _judged(test_conn, nights, det)
+    assert auto == "REJECTED" and "the catalogue period P=0.6000 d (VSX)" in reason
+
+    # a wrong catalogue period is not replaced by a right fitted one
+    nights2 = _more_nights(test_conn)
+    obj2, det2 = _binary(test_conn, nights2, "wrong catalogue", period=0.9)
+    _confirm_var(test_conn, obj2, nights2[1])
+    _estimate(test_conn, obj2, PERIOD)
+    assert _judged(test_conn, nights2, det2) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "estimate",
+    [
+        {"fap": 0.5},  # not significant
+        {"fap": None},
+        {"method": "LS-guided"},  # a user-guided estimate never sets PERIOD
+        {"verify_status": "long_period_needs_tie"},
+    ],
+)
+def test_an_unusable_ls_estimate_is_not_a_period(test_conn, estimate) -> None:
+    nights = _nights(test_conn)
+    obj, det = _binary(test_conn, nights, "unusable estimate", period=None)
+    _confirm_var(test_conn, obj, nights[1])
+    _estimate(test_conn, obj, PERIOD, **estimate)
+    assert _judged(test_conn, nights, det) == (None, None)
+
+
+def test_the_best_ls_estimate_is_the_one_with_most_nights(test_conn) -> None:
+    nights = _nights(test_conn)
+    obj, det = _binary(test_conn, nights, "best estimate", period=None)
+    _confirm_var(test_conn, obj, nights[1])
+    _estimate(test_conn, obj, PERIOD, n_nights=3, night_ids=[1, 2, 3])
+    # the choice of relphot.objperiod's best_pe: the estimate over most nights, right or wrong
+    _estimate(test_conn, obj, WRONG, n_nights=5, night_ids=[1, 2, 3, 4, 5])
+    assert _judged(test_conn, nights, det) == (None, None)
+    _estimate(test_conn, obj, PERIOD, n_nights=6, night_ids=[1, 2, 3, 4, 5, 6])
+    auto, reason = _judged(test_conn, nights, det)
+    assert auto == "REJECTED" and "the fitted LS period P=0.6000 d (6 nights)" in reason
+
+
+@pytest.mark.parametrize(
+    "host_row",
+    [
+        ("TOI", "TOI-1", None, None, None, 0.5),
+        ("NASA Exoplanet Archive", "planet b", None, None, None, 0.5),
+        ("VSX", "x", "EP", None, None, 0.5),  # catalogued as an exoplanet transit
+    ],
+)
+def test_a_known_planet_host_is_never_judged_even_when_confirmed_as_a_variable(
+    test_conn, host_row
+) -> None:
+    nights = _nights(test_conn)
+    obj, det = _binary(test_conn, nights, "confirmed host", period=None, extra=(host_row,))
+    _confirm_var(test_conn, obj, nights[1])
+    _estimate(test_conn, obj, PERIOD)
+    _manual(test_conn, obj, PERIOD)
+    report = update_auto_verdicts(test_conn, nights)
+    test_conn.commit()
+    assert report.n_variability == 0 and _detection(test_conn, det) == (None, None, None)
+    with test_conn.cursor() as cur:
+        assert variability_reasons(cur, nights[0]) == {}
+
+
+def test_a_rejected_or_cleared_var_verdict_makes_the_star_ineligible_again(test_conn) -> None:
+    nights = _nights(test_conn)
+    obj, det = _binary(test_conn, nights, "withdrawn", period=None)
+    _estimate(test_conn, obj, PERIOD)
+    _confirm_var(test_conn, obj, nights[1])
+    assert _judged(test_conn, nights, det)[0] == "REJECTED"
+    with test_conn.cursor() as cur:  # the person takes it back, then rejects it
+        cur.execute("UPDATE relphot.user_night_review SET var_verdict = 'REJECTED'")
+    test_conn.commit()
+    assert _judged(test_conn, nights, det) == (None, None)
+
+
+def test_a_half_period_is_tried_at_twice_its_value_for_a_fitted_period_only(test_conn) -> None:
+    nights = _nights(test_conn)
+    # the eclipse repeats every PERIOD; a periodogram of such a star peaks at PERIOD / 2
+    obj, det = _binary(test_conn, nights, "half period", period=None)
+    _confirm_var(test_conn, obj, nights[1])
+    _estimate(test_conn, obj, PERIOD / 2, n_nights=4)
+    auto, reason = _judged(test_conn, nights, det)
+    assert auto == "REJECTED"
+    assert reason.startswith(
+        "variability: twice the fitted LS period P=0.3000 d (4 nights) predicts this dip from 4 "
+        "other nights folded ("
+    )
+    # the manual period is a measured one too
+    _manual(test_conn, obj, PERIOD / 2)
+    with test_conn.cursor() as cur:
+        cur.execute("DELETE FROM relphot.period_estimate")
+    test_conn.commit()
+    assert _judged(test_conn, nights, det)[1].startswith(
+        "variability: twice the manual period P=0.3000 d predicts"
+    )
+
+    # a catalogue period is used as catalogued: half of it does not reject
+    nights2 = _more_nights(test_conn)
+    _obj2, det2 = _binary(test_conn, nights2, "catalogue half", period=PERIOD / 2)
+    assert _judged(test_conn, nights2, det2) == (None, None)
+
+
+def test_the_repeat_test_names_a_fitted_period_too(test_conn) -> None:
+    nights = _nights(test_conn)
+    obj, dets = _flat_events(test_conn, nights, "fitted repeater", 0.5)
+    with test_conn.cursor() as cur:  # a fitted period instead of the catalogue's
+        cur.execute("DELETE FROM relphot.catalog_match WHERE obj_id = %s", (obj,))
+    test_conn.commit()
+    _confirm_var(test_conn, obj, nights[0])
+    _estimate(test_conn, obj, 0.5, n_nights=4)
+    report = update_auto_verdicts(test_conn, nights)
+    test_conn.commit()
+    assert report.n_variability == 4
+    for det in dets:
+        assert _detection(test_conn, det)[2].startswith(
+            "variability: the dip repeats at multiples of the fitted LS period P=0.5000 d "
+            "(4 nights): 3 other events at n*P (or odd n*P/2), chance p="
+        )
+
+
+def test_analyze_fits_a_confirmed_variable_once_and_then_judges_its_nights(test_conn) -> None:
+    night = _insert_night(test_conn, "20250101")
+    others = [_insert_night(test_conn, f"2025010{k + 2}") for k in range(4)]
+    obj_id = _insert_object(test_conn, "analyzed confirmed binary")
+    flux_of = _eclipses()
+    _insert_star_night_and_lc(test_conn, obj_id, night, 0, *_event_night(flux_of, TC))
+    for k, (other, start) in enumerate(zip(others, _STARTS, strict=False), start=1):
+        _insert_star_night_and_lc(test_conn, obj_id, other, k,
+                                  *_lc_night(k, flux_of, seed=10 + k, start=start))
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.detection (obj_id, night_id, kind, snr, depth, tc_bjd_tdb, "
+            "duration_h, tier, flags) VALUES (%s, %s, 'transit', 12.0, 0.15, %s, %s, 1, 'OK') "
+            "RETURNING det_id", (obj_id, night, TC, DUR_H),
+        )
+        (det_id,) = cur.fetchone()
+    test_conn.commit()
+
+    # no catalogue period, nobody confirmed the star: analysed (no periodogram yet), no estimate
+    first = analyze(test_conn, settings=Settings(), workers=1)
+    test_conn.commit()
+    assert first.n_objects == 1 and first.n_period_estimates == 0 and first.n_variability == 0
+    assert _detection(test_conn, det_id) == ("UNCONFIRMED", None, None)
+    assert analyze(test_conn, settings=Settings(), workers=1).n_objects == 0  # nothing dirty
+
+    # a person confirms it as a variable: the next default run fits it again, once
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.user_night_review (obj_id, night_id, var_verdict) "
+            "VALUES (%s, %s, 'CONFIRMED')", (obj_id, others[0]),
+        )
+        cur.execute(
+            "UPDATE relphot.object SET var_reviewed_at = now() WHERE obj_id = %s", (obj_id,)
+        )
+    test_conn.commit()
+    second = analyze(test_conn, settings=Settings(), workers=1)
+    test_conn.commit()
+    assert second.n_objects == 1 and second.n_period_estimates == 1
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT period, fap FROM relphot.period_estimate WHERE obj_id = %s AND method = 'LS'",
+            (obj_id,),
+        )
+        period, fap = cur.fetchone()
+    assert fap < 0.01 and any(abs(period - PERIOD * f) < 0.01 for f in (0.5, 1.0))
+    assert second.n_variability == 1  # the check of its nights ran after the fit
+    assert _detection(test_conn, det_id)[1] == "REJECTED"
+    assert "the fitted LS period P=" in _detection(test_conn, det_id)[2]
+
+    assert analyze(test_conn, settings=Settings(), workers=1).n_objects == 0  # once

@@ -12,6 +12,16 @@ exop_source, var_source, class, class_source, n_review_pending, n_nights_reviewe
 This module imports only the standard library and psycopg (plus, lazily,
 :mod:`relphot.config`) so the web app can use it without importing ``relphot.db``.
 
+A night's verdict of a flag and the ``detection.status`` of that night's events of the flag are
+ONE value, kept equal by every write: the EXOP verdict and the active ``kind = 'transit'`` events,
+the VAR verdict and the active per-night variability events (:data:`NIGHT_VAR_KINDS`; only
+``'variable'`` is stored per night, the other kinds belong to a multi-night run).
+:func:`night_verdict` (events -> night), :func:`plan_night_to_events` (night -> events),
+:func:`sync_night_from_events` and :func:`apply_night_verdict_to_events` do it for either flag;
+the ``*_exop_*`` and ``transit_*`` names are the EXOP form of the same functions. Every write of a
+VAR verdict also stamps ``relphot.object.var_reviewed_at`` (:func:`stamp_var_reviewed`), which makes
+the next ``relphot db analyze`` fit that object's period again, once.
+
 It also holds the rules for superseded transit events (``relphot.detection.superseded_by``):
 the light curve of ONE object on ONE night may carry several transit events -- the search's and a
 person's RERUNs -- that fit the same transit; one is the active event and the others are
@@ -27,14 +37,20 @@ __all__ = [
     "NIGHT_VAR_KINDS",
     "OVERLAP_FRAC",
     "PLANET_CATALOGS",
+    "apply_night_verdict_to_events",
     "competing_events",
+    "events_of_night",
     "events_overlap",
     "keep_transit_event",
     "night_state",
+    "night_verdict",
     "plan_keep",
     "plan_night_exop_to_events",
+    "plan_night_to_events",
     "refresh_flags",
+    "stamp_var_reviewed",
     "sync_night_exop_from_events",
+    "sync_night_from_events",
     "transit_night_verdict",
 ]
 
@@ -319,15 +335,27 @@ def night_state(
     }
 
 
-def transit_night_verdict(statuses: list[str | None]) -> str | None:
-    """The night EXOP verdict that goes with the person's verdicts on one night's transit events.
+#: The per-night event kinds whose ``status`` is one value with the night's verdict of a flag.
+_VERDICT_KINDS = {"exop": ("transit",), "var": NIGHT_VAR_KINDS}
 
-    ``statuses`` are the ``detection.status`` values of the active transit events (not superseded
-    by another) of one object on one night (``None`` reads as UNCONFIRMED). One CONFIRMED event
-    makes the night CONFIRMED; otherwise the night is REJECTED when every event is REJECTED;
-    anything else (no events, or some still open) is no verdict, i.e. ``None`` = automatic. An
-    event's automatic rejection (``auto_status``) is not a person's verdict and is not looked at
-    here.
+
+def _verdict_column(flag: str) -> str:
+    """The ``user_night_review`` column of ``flag`` (``'exop'`` or ``'var'``)."""
+    if flag not in _VERDICT_KINDS:
+        msg = f"unknown flag {flag!r}: expected 'exop' or 'var'"
+        raise ValueError(msg)
+    return f"{flag}_verdict"
+
+
+def night_verdict(statuses: list[str | None]) -> str | None:
+    """The night verdict (EXOP or VAR) that goes with the person's verdicts on its events.
+
+    ``statuses`` are the ``detection.status`` values of the active events of the flag (not
+    superseded by another) of one object on one night (``None`` reads as UNCONFIRMED). One
+    CONFIRMED event makes the night CONFIRMED; otherwise the night is REJECTED when every event is
+    REJECTED; anything else (no events, or some still open) is no verdict, i.e. ``None`` =
+    automatic. An event's automatic rejection (``auto_status``) is not a person's verdict and is
+    not looked at here.
     """
     states = [s or "UNCONFIRMED" for s in statuses]
     if "CONFIRMED" in states:
@@ -337,14 +365,20 @@ def transit_night_verdict(statuses: list[str | None]) -> str | None:
     return None
 
 
-def plan_night_exop_to_events(
+def transit_night_verdict(statuses: list[str | None]) -> str | None:
+    """The night EXOP verdict that goes with the person's verdicts on one night's transit events
+    (:func:`night_verdict`)."""
+    return night_verdict(statuses)
+
+
+def plan_night_to_events(
     events: list[tuple[int, str | None]], previous: str | None, new: str | None
 ) -> tuple[list[int], str]:
-    """The ``det_id`` s of one night's transit events to set, and to what, when that night's
-    EXOP verdict goes from ``previous`` to ``new`` (the inverse of :func:`transit_night_verdict`).
+    """The ``det_id`` s of one night's events to set, and to what, when that night's verdict
+    (EXOP or VAR) goes from ``previous`` to ``new`` (the inverse of :func:`night_verdict`).
 
-    ``events`` are ``(det_id, status)`` of the active transit events (not superseded by another)
-    of the object on the night.
+    ``events`` are ``(det_id, status)`` of the active events of the flag (not superseded by
+    another) of the object on the night.
 
     - ``new`` REJECTED: every event not yet REJECTED becomes REJECTED.
     - ``new`` CONFIRMED: every event not REJECTED becomes CONFIRMED; an event a person REJECTED
@@ -368,14 +402,71 @@ def plan_night_exop_to_events(
     return [d for d, s in states.items() if s == previous], "UNCONFIRMED"
 
 
-def sync_night_exop_from_events(cur, pairs: set[tuple[int, int | None]]) -> list[dict]:
-    """Events -> night: bring the EXOP verdict of each ``(obj_id, night_id)`` to what its active
-    transit events (not superseded by another) say (:func:`transit_night_verdict`); a row left
-    with no verdict and no note is deleted. A superseded event's own status is kept but is not
-    looked at. ``cur`` is a cursor of an open transaction, which the caller commits.
+def plan_night_exop_to_events(
+    events: list[tuple[int, str | None]], previous: str | None, new: str | None
+) -> tuple[list[int], str]:
+    """:func:`plan_night_to_events` for the night's EXOP verdict and its transit events."""
+    return plan_night_to_events(events, previous, new)
 
-    Returns ``[{obj_id, night_id, exop}]`` for the pairs, ``exop`` being the verdict or ``None``.
+
+def stamp_var_reviewed(cur, obj_ids) -> None:
+    """Set ``relphot.object.var_reviewed_at`` to now for ``obj_ids``: a person's VAR verdict of
+    the object was set, changed or cleared. The next default ``relphot db analyze`` re-targets an
+    object whose stamp is newer than its oldest periodogram, so its period is fitted again once.
+    ``cur`` is a cursor of an open transaction, which the caller commits."""
+    ids = sorted({int(o) for o in obj_ids})
+    if ids:
+        cur.execute(
+            "UPDATE relphot.object SET var_reviewed_at = now() WHERE obj_id = ANY(%s)", (ids,)
+        )
+
+
+def events_of_night(cur, flag: str, obj_id: int, night_id: int) -> list[tuple[int, str | None]]:
+    """``(det_id, status)`` of the active events of ``flag`` (``'exop'``: transit; ``'var'``: the
+    per-night variability kinds) of one object on one night."""
+    _verdict_column(flag)
+    cur.execute(
+        "SELECT det_id, status FROM relphot.detection "
+        "WHERE obj_id = %s AND night_id = %s AND kind = ANY(%s) AND superseded_by IS NULL "
+        "ORDER BY det_id",
+        (obj_id, night_id, list(_VERDICT_KINDS[flag])),
+    )
+    return cur.fetchall()
+
+
+def apply_night_verdict_to_events(
+    cur, flag: str, obj_id: int, changes: list[tuple[int, str | None, str | None]]
+) -> list[int]:
+    """Night -> events: set the events of ``flag`` of each ``(night_id, previous, new)`` verdict
+    change of the object as :func:`plan_night_to_events` says. Returns the ``det_id`` s whose
+    status changed. ``cur`` is a cursor of an open transaction, which the caller commits."""
+    changed: list[int] = []
+    for night_id, previous, new in changes:
+        det_ids, status = plan_night_to_events(
+            events_of_night(cur, flag, obj_id, night_id), previous, new
+        )
+        if det_ids:
+            cur.execute(
+                "UPDATE relphot.detection SET status = %s WHERE det_id = ANY(%s)",
+                (status, det_ids),
+            )
+            changed.extend(det_ids)
+    return sorted(changed)
+
+
+def sync_night_from_events(cur, flag: str, pairs: set[tuple[int, int | None]]) -> list[dict]:
+    """Events -> night: bring the verdict of ``flag`` (``'exop'`` or ``'var'``) of each
+    ``(obj_id, night_id)`` to what its active events of the flag (not superseded by another) say
+    (:func:`night_verdict`); a row left with no verdict and no note is deleted. A superseded
+    event's own status is kept but is not looked at. A pair with no such event at all keeps its
+    verdict (it stands on its own) and is left out of the result. A VAR verdict that changed
+    stamps its object (:func:`stamp_var_reviewed`). ``cur`` is a cursor of an open transaction,
+    which the caller commits.
+
+    Returns ``[{obj_id, night_id, <flag>}]`` for the pairs, the flag key being the verdict or
+    ``None``.
     """
+    column = _verdict_column(flag)
     pairs = {(o, n) for o, n in pairs if n is not None}
     if not pairs:
         return []
@@ -385,39 +476,52 @@ def sync_night_exop_from_events(cur, pairs: set[tuple[int, int | None]]) -> list
         "FROM relphot.detection d "
         "JOIN unnest(%s::bigint[], %s::integer[]) AS p(obj_id, night_id) "
         "ON p.obj_id = d.obj_id AND p.night_id = d.night_id "
-        "WHERE d.kind = 'transit' AND d.superseded_by IS NULL GROUP BY d.obj_id, d.night_id",
-        (list(obj_ids), list(night_ids)),
+        "WHERE d.kind = ANY(%s) AND d.superseded_by IS NULL GROUP BY d.obj_id, d.night_id",
+        (list(obj_ids), list(night_ids), list(_VERDICT_KINDS[flag])),
     )
     states = {(o, n): statuses for o, n, statuses in cur.fetchall()}
     result = []
+    changed_objs: set[int] = set()
     for obj_id, night_id in sorted(pairs):
-        verdict = transit_night_verdict(states.get((obj_id, night_id), []))
+        if (obj_id, night_id) not in states:
+            continue
+        verdict = night_verdict(states[(obj_id, night_id)])
         params = {"obj_id": obj_id, "night_id": night_id, "verdict": verdict}
         if verdict is not None:
             cur.execute(
-                "INSERT INTO relphot.user_night_review (obj_id, night_id, exop_verdict) "
+                f"INSERT INTO relphot.user_night_review (obj_id, night_id, {column}) "
                 "VALUES (%(obj_id)s, %(night_id)s, %(verdict)s) "
                 "ON CONFLICT (obj_id, night_id) DO UPDATE SET "
-                "exop_verdict = EXCLUDED.exop_verdict, updated_at = now() "
-                "WHERE relphot.user_night_review.exop_verdict IS DISTINCT FROM "
-                "EXCLUDED.exop_verdict",
+                f"{column} = EXCLUDED.{column}, updated_at = now() "
+                f"WHERE relphot.user_night_review.{column} IS DISTINCT FROM "
+                f"EXCLUDED.{column}",
                 params,
             )
         else:
             cur.execute(
-                "UPDATE relphot.user_night_review SET exop_verdict = NULL, updated_at = now() "
+                f"UPDATE relphot.user_night_review SET {column} = NULL, updated_at = now() "
                 "WHERE obj_id = %(obj_id)s AND night_id = %(night_id)s "
-                "AND exop_verdict IS NOT NULL",
+                f"AND {column} IS NOT NULL",
                 params,
             )
+        if cur.rowcount and flag == "var":
+            changed_objs.add(obj_id)
+        if verdict is None:
             cur.execute(
                 "DELETE FROM relphot.user_night_review WHERE obj_id = %(obj_id)s "
                 "AND night_id = %(night_id)s AND exop_verdict IS NULL AND var_verdict IS NULL "
                 "AND note IS NULL",
                 params,
             )
-        result.append({"obj_id": obj_id, "night_id": night_id, "exop": verdict})
+        result.append({"obj_id": obj_id, "night_id": night_id, flag: verdict})
+    stamp_var_reviewed(cur, changed_objs)
     return result
+
+
+def sync_night_exop_from_events(cur, pairs: set[tuple[int, int | None]]) -> list[dict]:
+    """:func:`sync_night_from_events` for the EXOP verdict and the transit events: returns
+    ``[{obj_id, night_id, exop}]`` for the pairs, ``exop`` being the verdict or ``None``."""
+    return sync_night_from_events(cur, "exop", pairs)
 
 
 # --------------------------------------------------------------------------

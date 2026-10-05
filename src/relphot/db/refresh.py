@@ -2,12 +2,14 @@
 
 Set-based SQL only -- no per-object Python loop. See docs/DB_PLAN.md ("CLASS
 precedence", ``analyze``) for the rules this implements. Only the auto-derived
-fields (n_nights, mean_mag, first/last night, detection/known summaries) and
-the derived ``period``/``period_source`` are computed by the main UPDATE here.
+fields (n_nights, mean_mag, first/last night, detection/known summaries) are
+computed by the main UPDATE here, and the derived ``period``/``period_source`` by
+:func:`relphot.objperiod.refresh_period` right after it (a separate module, so the web can refresh
+the PERIOD after a verdict without importing this package).
 The two independent flags ``is_exop`` / ``is_var``, their sources, the derived
 ``class`` / ``class_source`` labels and the review counters are set first, in the
 same transaction, by :func:`relphot.objflags.refresh_flags`; the period branches
-below read the flags it just wrote. Neither flag depends on the other, so a star can
+read the flags it just wrote. Neither flag depends on the other, so a star can
 be a planet host and a variable at once.
 
 There is no manual pin on a flag. A person's per-night verdicts
@@ -17,7 +19,8 @@ literature matches and gated multi-night detections (``class_multinight_kinds``,
 default only ``'recurrent'``) always count; a night loaded later is evaluated
 automatically. See :mod:`relphot.objflags`. ``period``/``period_source`` have their own independent
 manual guard: a row whose ``period_source`` is ``'manual'`` (set by the web when a
-person enters a period by hand) keeps its period untouched. ``object.status`` is
+person enters a period by hand) is left as it is, ``period_err`` and ``period_n_nights``
+included (an adopted estimate keeps its error). ``object.status`` is
 never set here. A detection a person created by reprocessing (``detection.origin
 = 'user'``) never sets a flag and never enters the best-transit summary: those
 come from the search's own detections only (``n_detections`` still counts them all). A search
@@ -30,7 +33,8 @@ keep counting every detection regardless of origin. ``duration_h`` comes from
 the best (highest-SNR) transit and ``duration_lower_limit`` says whether that
 transit is incomplete, i.e. ``duration_h`` is only a minimum.
 
-For an auto (non-manual) ``period_source``, the priority is: literature
+For an auto (non-manual) ``period_source`` (:func:`relphot.objperiod.refresh_period`), the priority
+is: literature
 ``known_period`` -> ``'catalog'`` first (a period measured from a few nights
 cannot beat a catalogued one: on T80S 20251104-06, 384 of 386 significant
 combined-LS peaks of catalogued variables disagreed with the literature
@@ -56,6 +60,7 @@ import psycopg
 
 from relphot.config import DbSettings
 from relphot.objflags import refresh_flags
+from relphot.objperiod import refresh_period
 
 __all__ = ["refresh_objects"]
 
@@ -94,12 +99,6 @@ var_amp AS (
     WHERE d.kind = 'variable'
     GROUP BY d.obj_id
 ),
-var_period_med AS (
-    SELECT d.obj_id, percentile_cont(0.5) WITHIN GROUP (ORDER BY d.period) AS median_period
-    FROM relphot.detection d JOIN target t ON t.obj_id = d.obj_id
-    WHERE d.kind = 'variable' AND d.period IS NOT NULL
-    GROUP BY d.obj_id
-),
 cm_agg AS (
     SELECT cm.obj_id, TRUE AS known,
            string_agg(DISTINCT cm.catalog, ', ' ORDER BY cm.catalog) AS source_db
@@ -117,23 +116,6 @@ variable_cm AS (
     FROM relphot.catalog_match cm JOIN target t ON t.obj_id = cm.obj_id
     WHERE cm.catalog NOT IN ('NASA Exoplanet Archive', 'TOI')
     ORDER BY cm.obj_id, (cm.type IS NULL), cm.catalog
-),
-best_pe AS (
-    SELECT DISTINCT ON (pe.obj_id) pe.obj_id, pe.period, pe.period_err, pe.n_nights, pe.fap
-    FROM relphot.period_estimate pe JOIN target t ON t.obj_id = pe.obj_id
-    WHERE pe.method = 'LS' AND pe.period IS NOT NULL
-        AND pe.verify_status IS DISTINCT FROM 'long_period_needs_tie'
-    ORDER BY pe.obj_id, pe.n_nights DESC, pe.computed_at DESC
-),
-bls_combined AS (
-    SELECT p.obj_id, p.peak_period, (p.extra ->> 'depth_snr')::double precision AS depth_snr
-    FROM relphot.periodogram p JOIN target t ON t.obj_id = p.obj_id
-    WHERE p.scope = 'combined' AND p.method = 'BLS'
-),
-ls_combined AS (
-    SELECT p.obj_id, p.peak_period, p.fap
-    FROM relphot.periodogram p JOIN target t ON t.obj_id = p.obj_id
-    WHERE p.scope = 'combined' AND p.method = 'LS'
 )
 UPDATE relphot.object o
 SET
@@ -152,39 +134,6 @@ SET
     known_name = COALESCE(pc.name, vc.name),
     known_type = vc.type,
     known_period = COALESCE(pc.period, vc.period),
-    period = CASE WHEN o.period_source IS DISTINCT FROM 'manual' THEN
-                COALESCE(
-                    pc.period, vc.period,
-                    CASE WHEN pe.fap <= %(ls_fap_threshold)s THEN pe.period END,
-                    CASE WHEN o.is_exop AND bc.depth_snr >= %(bls_min_snr)s
-                         THEN bc.peak_period END,
-                    CASE WHEN o.is_var AND lc.fap <= %(ls_fap_threshold)s
-                         THEN lc.peak_period END,
-                    vpm.median_period
-                )
-             ELSE o.period END,
-    period_source = CASE WHEN o.period_source IS DISTINCT FROM 'manual' THEN
-                CASE
-                    WHEN COALESCE(pc.period, vc.period) IS NOT NULL THEN 'catalog'
-                    WHEN pe.fap <= %(ls_fap_threshold)s THEN 'LS'
-                    WHEN o.is_exop AND bc.depth_snr >= %(bls_min_snr)s THEN 'BLS'
-                    WHEN o.is_var AND lc.fap <= %(ls_fap_threshold)s THEN 'LS'
-                    WHEN vpm.median_period IS NOT NULL THEN 'night-LS'
-                    ELSE NULL
-                END
-             ELSE o.period_source END,
-    period_err = CASE WHEN o.period_source IS DISTINCT FROM 'manual' THEN
-                CASE
-                    WHEN pc.period IS NOT NULL THEN pc.period_err
-                    WHEN vc.period IS NOT NULL THEN vc.period_err
-                    WHEN pe.fap <= %(ls_fap_threshold)s THEN pe.period_err
-                    ELSE NULL
-                END
-             ELSE NULL END,
-    period_n_nights = CASE WHEN o.period_source IS DISTINCT FROM 'manual'
-                        AND COALESCE(pc.period, vc.period) IS NULL
-                        AND pe.fap <= %(ls_fap_threshold)s
-                    THEN pe.n_nights ELSE NULL END,
     updated_at = now()
 FROM target tgt
 LEFT JOIN sn_agg sa ON sa.obj_id = tgt.obj_id
@@ -192,13 +141,9 @@ LEFT JOIN night_range nr ON nr.obj_id = tgt.obj_id
 LEFT JOIN det_agg da ON da.obj_id = tgt.obj_id
 LEFT JOIN best_transit bt ON bt.obj_id = tgt.obj_id
 LEFT JOIN var_amp va ON va.obj_id = tgt.obj_id
-LEFT JOIN var_period_med vpm ON vpm.obj_id = tgt.obj_id
 LEFT JOIN cm_agg cm ON cm.obj_id = tgt.obj_id
 LEFT JOIN planet_cm pc ON pc.obj_id = tgt.obj_id
 LEFT JOIN variable_cm vc ON vc.obj_id = tgt.obj_id
-LEFT JOIN best_pe pe ON pe.obj_id = tgt.obj_id
-LEFT JOIN bls_combined bc ON bc.obj_id = tgt.obj_id
-LEFT JOIN ls_combined lc ON lc.obj_id = tgt.obj_id
 WHERE o.obj_id = tgt.obj_id
 """
 
@@ -211,7 +156,10 @@ def refresh_objects(
     ls_fap_threshold: float | None = None,
     class_multinight_kinds: Sequence[str] | None = None,
 ) -> None:
-    """Recompute every derived ``relphot.object`` field, in one set-based UPDATE.
+    """Recompute every derived ``relphot.object`` field, in set-based UPDATEs.
+
+    The flags (:func:`relphot.objflags.refresh_flags`), then the summary fields, then the PERIOD
+    (:func:`relphot.objperiod.refresh_period`), in the caller's transaction.
 
     ``obj_ids`` restricts the refresh to those objects; ``None`` (the
     default) refreshes every object in the table. ``bls_min_snr`` and
@@ -229,9 +177,7 @@ def refresh_objects(
     if class_multinight_kinds is None:
         class_multinight_kinds = DbSettings().class_multinight_kinds
 
-    params: dict[str, object] = {
-        "bls_min_snr": bls_min_snr, "ls_fap_threshold": ls_fap_threshold,
-    }
+    params: dict[str, object] = {}
     if obj_ids is None:
         sql = _REFRESH_SQL.format(target_filter="")
     else:
@@ -240,7 +186,8 @@ def refresh_objects(
             return
         sql = _REFRESH_SQL.format(target_filter=" WHERE obj_id = ANY(%(obj_ids)s)")
         params["obj_ids"] = obj_ids
-    # flags first (same transaction): the PERIOD branches below read o.is_exop / o.is_var
+    # flags first (same transaction): the PERIOD branches read o.is_exop / o.is_var
     refresh_flags(conn, obj_ids, class_multinight_kinds=list(class_multinight_kinds))
     with conn.cursor() as cur:
         cur.execute(sql, params)
+    refresh_period(conn, obj_ids, bls_min_snr=bls_min_snr, ls_fap_threshold=ls_fap_threshold)

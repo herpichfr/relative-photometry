@@ -4,8 +4,8 @@ Three kinds of rule write ``detection.auto_status = 'REJECTED'`` and ``auto_reas
 per-night pass, :func:`update_auto_verdicts`, which unions the reasons of every rule that fires:
 the cross-candidate (coincidence) veto below, the shape rules of :func:`shape_reasons`
 (``EDGE_OUTLIER``, ``NO_DIP``, ``NO_BASELINE``, read from the ``transit_shape`` row) and the
-catalogue-period rule of :func:`variability_reasons` (``VARIABILITY``, read from the object's
-catalogue period and light curves). A person's ``status`` always wins
+period rule of :func:`variability_reasons` (``VARIABILITY``, read from the object's period and
+light curves). A person's ``status`` always wins
 (:func:`relphot.web.app._effective_status`).
 
 The coincidence veto, see docs/DB_PLAN.md ("Coincident events"). One planet cannot transit two
@@ -45,13 +45,27 @@ user-origin detection is none of these. With ``skip_det_ids`` (the events a pers
 other events of their object for ``VARIABILITY``) but their own verdict and
 ``transit_coincidence`` row are left exactly as stored. It does not commit.
 
-``VARIABILITY`` (:mod:`relphot.dip_variability`) rejects a search event whose star's CATALOGUE
-period explains the dip: the object has a ``catalog_match`` row that is not a planet catalogue
-(:data:`relphot.objflags.PLANET_CATALOGS`) with ``period > 0`` and no planet-catalogue row at all
-(a known host's period is a transit period, so a repeat would confirm it). The period is that of
-the eligible row nearest on the sky, used as catalogued. The event's night is predicted from the
-object's other nights folded at that period (``auto_var_phase_*``), or other search events of the
-object repeat at multiples of it (``auto_var_repeat_p_max``); either fires the rule.
+``VARIABILITY`` (:mod:`relphot.dip_variability`) rejects a search event whose star's period
+explains the dip. The star is never a known planet host: no ``catalog_match`` row of a planet
+catalogue (:data:`relphot.objflags.PLANET_CATALOGS`) and none of VSX type ``EP`` (a host's period is
+a transit period, so a repeat would confirm it). Its period is, in this priority:
+
+1. the CATALOGUE period: the ``catalog_match`` row that is not a planet catalogue with
+   ``period > 0`` nearest on the sky, used as catalogued;
+2. for a star a person confirmed as a variable (``var_verdict = 'CONFIRMED'`` on some night), the
+   object's period when its ``period_source`` is ``'manual'`` (a person entered it);
+3. for such a star, the object's best ``method = 'LS'`` ``period_estimate`` (largest
+   ``n_nights``, then latest; not a ``long_period_needs_tie`` one) when its fap is at most
+   ``ls_fap_threshold``, with its ``period_err`` (the choice of
+   :func:`relphot.objperiod.refresh_period`).
+
+A star with none of these is not judged. The event's night is predicted from the object's other
+nights folded at that period (``auto_var_phase_*``), or other search events of the object repeat at
+multiples of it (``auto_var_repeat_p_max``); either fires the rule. A period of the last two kinds
+(measured, its harmonic unchecked) is also tried at twice its value in the phase test, since the
+period of an eclipsing binary is often half the orbital one (:mod:`relphot.dip_variability`); a
+catalogue period is not. The reason names where the period comes from. The thresholds and the
+behaviour for a catalogue period are the same for every star.
 """
 
 from __future__ import annotations
@@ -288,6 +302,23 @@ _CATALOG_SQL = """
     FROM relphot.catalog_match WHERE obj_id = ANY(%s)
 """
 
+#: for the objects a person confirmed as variables on some night: the object's own period and its
+#: best LS period estimate (the choice of ``relphot.objperiod``'s ``best_pe``)
+_CONFIRMED_PERIOD_SQL = """
+    SELECT o.obj_id, o.period, o.period_source, o.period_err,
+           pe.period, pe.period_err, pe.n_nights, pe.fap
+    FROM relphot.object o
+    LEFT JOIN LATERAL (
+        SELECT p.period, p.period_err, p.n_nights, p.fap FROM relphot.period_estimate p
+        WHERE p.obj_id = o.obj_id AND p.method = 'LS' AND p.period IS NOT NULL
+              AND p.verify_status IS DISTINCT FROM 'long_period_needs_tie'
+        ORDER BY p.n_nights DESC, p.computed_at DESC LIMIT 1
+    ) pe ON true
+    WHERE o.obj_id = ANY(%s)
+      AND EXISTS (SELECT 1 FROM relphot.user_night_review r
+                  WHERE r.obj_id = o.obj_id AND r.var_verdict = 'CONFIRMED')
+"""
+
 #: every night's light curve of the objects, one row per (object, night)
 _LC_SQL = """
     SELECT obj_id, night_id, bjd_tdb, flux, flux_err FROM relphot.lightcurve
@@ -321,6 +352,18 @@ def _reason(n_similar: int, window_days: float, n_expected: float, p_chance: flo
     )
 
 
+def _is_planet_type(type_: str | None) -> bool:
+    """Whether a catalogued type marks an exoplanet transit: VSX ``EP``, matched as a token of the
+    ``|`` / ``,``-separated type."""
+    return _PLANET_TYPE in {tok.strip().upper() for tok in re.split(r"[|,]", type_ or "")}
+
+
+def _is_planet_host(rows: Sequence[tuple]) -> bool:
+    """Whether the object's ``catalog_match`` rows (as in :func:`_variability_period`) are those of
+    a known planet host: a planet-catalogue row or a row of an exoplanet type."""
+    return any(row[0] in PLANET_CATALOGS or _is_planet_type(row[2]) for row in rows)
+
+
 def _variability_period(rows: Sequence[tuple]) -> tuple[float, float | None, str] | None:
     """``(period, period_err, catalog)`` of one object's catalogue period, or ``None``.
 
@@ -335,7 +378,7 @@ def _variability_period(rows: Sequence[tuple]) -> tuple[float, float | None, str
     eligible = [
         row for row in rows
         if row[3] is not None and math.isfinite(row[3]) and row[3] > 0
-        and _PLANET_TYPE not in {tok.strip().upper() for tok in re.split(r"[|,]", row[2] or "")}
+        and not _is_planet_type(row[2])
     ]
     if not eligible:
         return None
@@ -345,9 +388,32 @@ def _variability_period(rows: Sequence[tuple]) -> tuple[float, float | None, str
     return float(period), (float(period_err) if period_err else None), catalog
 
 
-def _variability_reason(period: float, catalog: str, verdict: VariabilityVerdict) -> str:
-    """The reason of a fired ``VARIABILITY``, naming the test(s) that fired with their numbers."""
-    which = f"P={period:.4f} d ({catalog})"
+def _confirmed_variability_period(
+    period: float | None, source: str | None, period_err: float | None,
+    est_period: float | None, est_err: float | None, est_nights: int | None, est_fap: float | None,
+    settings: DbSettings,
+) -> tuple[float, float | None, str, bool] | None:
+    """``(period, period_err, label, try_double)`` of a person-confirmed variable without a
+    catalogue period, or ``None``: the object's manual period, else its best LS estimate when
+    significant (module docstring). ``label`` is how the reason names the period."""
+
+    def usable(p: float | None) -> bool:
+        return p is not None and math.isfinite(p) and p > 0
+
+    if source == "manual" and usable(period):
+        err = float(period_err) if period_err else None
+        return float(period), err, f"the manual period P={period:.4f} d", True
+    if usable(est_period) and est_fap is not None and est_fap <= settings.ls_fap_threshold:
+        n = int(est_nights or 0)
+        label = f"the fitted LS period P={est_period:.4f} d ({n} night{'s' if n != 1 else ''})"
+        return float(est_period), (float(est_err) if est_err else None), label, True
+    return None
+
+
+def _variability_reason(label: str, verdict: VariabilityVerdict) -> str:
+    """The reason of a fired ``VARIABILITY``, naming the test(s) that fired with their numbers;
+    ``label`` says where the period comes from (``the catalogue period P=0.6000 d (VSX)``)."""
+    which = f"twice {label}" if verdict.phase_factor == 2 else label
     phase = (
         f"predicts this dip from {verdict.n_nights} other night"
         f"{'s' if verdict.n_nights != 1 else ''} folded (predicted/observed depth "
@@ -358,13 +424,13 @@ def _variability_reason(period: float, catalog: str, verdict: VariabilityVerdict
         f"(or odd n*P/2), chance p={_short_p(verdict.p_tail)}"
     )
     if verdict.phase and verdict.repeat:
+        again = "it" if verdict.phase_factor == 1 else label
         return (
-            f"variability: the catalogue period {which} {phase} and the dip repeats at "
-            f"multiples of it: {repeat}"
+            f"variability: {which} {phase} and the dip repeats at multiples of {again}: {repeat}"
         )
     if verdict.phase:
-        return f"variability: the catalogue period {which} {phase}"
-    return f"variability: the dip repeats at multiples of the catalogue period {which}: {repeat}"
+        return f"variability: {which} {phase}"
+    return f"variability: the dip repeats at multiples of {label}: {repeat}"
 
 
 def variability_reasons(
@@ -376,11 +442,13 @@ def variability_reasons(
     """The ``VARIABILITY`` rule on one night: ``{det_id: reason}`` of the events it rejects.
 
     Reads only. Judges every search transit detection of the night (not in ``skip``, with a
-    ``tc_bjd_tdb`` and ``duration_h``) of an object with a catalogue period
-    (:func:`_variability_period`) and a light curve on the night, with
-    :func:`relphot.dip_variability.variability_verdict`: the other nights are the object's other
-    light curves, the other events its search events on other nights. One query each for the
-    catalogue rows, light curves and events of all the night's eligible objects.
+    ``tc_bjd_tdb`` and ``duration_h``) of an object with a usable period (the catalogue period,
+    :func:`_variability_period`, else that of a person-confirmed variable,
+    :func:`_confirmed_variability_period`; never a planet host's) and a light curve on the night,
+    with :func:`relphot.dip_variability.variability_verdict`: the other nights are the object's
+    other light curves, the other events its search events on other nights. One query each for the
+    catalogue rows, confirmed-variable periods, light curves and events of all the night's
+    eligible objects.
     """
     s = settings if settings is not None else DbSettings()
     skip_ids = {int(i) for i in skip}
@@ -393,8 +461,25 @@ def variability_reasons(
     rows: dict[int, list[tuple]] = {}
     for obj_id, catalog, name, type_, period, period_err, sep in cur.fetchall():
         rows.setdefault(obj_id, []).append((catalog, name, type_, period, period_err, sep))
-    periods = {obj_id: _variability_period(r) for obj_id, r in rows.items()}
-    events = [e for e in events if periods.get(e[1]) is not None]
+    # obj_id -> (period, period_err, label of its origin, also try twice the period)
+    periods: dict[int, tuple[float, float | None, str, bool]] = {}
+    no_catalogue_period: list[int] = []
+    for obj_id in sorted({int(e[1]) for e in events}):
+        obj_rows = rows.get(obj_id, [])
+        found = _variability_period(obj_rows)
+        if found is not None:
+            period, period_err, catalog = found
+            label = f"the catalogue period P={period:.4f} d ({catalog})"
+            periods[obj_id] = (period, period_err, label, False)
+        elif not _is_planet_host(obj_rows):
+            no_catalogue_period.append(obj_id)
+    if no_catalogue_period:
+        cur.execute(_CONFIRMED_PERIOD_SQL, (no_catalogue_period,))
+        for obj_id, *fields in cur.fetchall():
+            chosen = _confirmed_variability_period(*fields, s)
+            if chosen is not None:
+                periods[obj_id] = chosen
+    events = [e for e in events if e[1] in periods]
     if not events:
         return {}
 
@@ -413,16 +498,16 @@ def variability_reasons(
         night_lcs = lcs.get(obj_id, {})
         if night_id not in night_lcs:
             continue
-        period, period_err, catalog = periods[obj_id]
+        period, period_err, label, try_double = periods[obj_id]
         others = [ev for ev in object_events.get(obj_id, []) if ev[1] != night_id]
         verdict = variability_verdict(
             night_lcs[night_id],
             [lc for other_night, lc in sorted(night_lcs.items()) if other_night != night_id],
             tc, duration, [ev[2] for ev in others], [ev[3] for ev in others],
-            period, period_err, s,
+            period, period_err, s, try_double,
         )
         if verdict.fired:
-            reasons[det_id] = _variability_reason(period, catalog, verdict)
+            reasons[det_id] = _variability_reason(label, verdict)
     return reasons
 
 
