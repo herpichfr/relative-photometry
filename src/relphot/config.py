@@ -25,6 +25,7 @@ __all__ = [
     "ComparisonSettings",
     "DbSettings",
     "DecorrelationSettings",
+    "FlagRelaxSettings",
     "LightcurveSettings",
     "MultiNightSettings",
     "ReferenceSettings",
@@ -929,6 +930,62 @@ class TailSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class FlagRelaxSettings:
+    """Advisory relaxation of PSF FLAGS bits on unguided nights.
+
+    The strict rule is ``FLAGS == 0`` for a reference or comparison star (and the tail screen's
+    neighbours) in every frame, and ``FLAGS & lightcurve.bad_flag_mask == 0`` for a light-curve
+    epoch. On a night that drifts hundreds of pixels (an unguided mount) every star sits within
+    one PSF FWHM of a masked hot pixel in a third to two thirds of the frames, so PSF FLAGS bit 16
+    (the masked pixels are excluded from the fit, the flux stays valid) would leave no reference
+    star. For a night of one of ``telescopes`` whose measured frame drift
+    (:func:`relphot.flagrelax.drift_span_px`: the larger of the dx and dy ranges of
+    :func:`relphot.border.measure_frame_offsets`, in px) is at least ``unguided_drift_px``, the
+    bits in ``relax_bits`` no longer disqualify a star and no longer mask an epoch of a light
+    curve; the epochs that carry them are stored as advisory (``flag_advisory`` of the
+    light-curve table, the database and the web). Every other night keeps the strict rules.
+
+    ``telescopes`` are upper-case TELESCOP values of the master frame. ``enabled`` False,
+    ``relax_bits`` 0 or no telescope switch the relaxation off. ``active_bits`` and
+    ``measured_drift_px`` are results, not options: the commands that select stars or build light
+    curves call :func:`relphot.flagrelax.resolve_flag_relaxation` right after loading the night,
+    so the settings stored in ``ref.npz`` / ``lc.npz`` record what was applied; a value a config
+    file holds for them is overwritten.
+
+    ``unguided_drift_px`` 300: the T80S nights (guided) drift 7-39 px, ROBO43 20250911 drifts 200 px
+    (and has no bit-16 epoch at all), ROBO43 20250909 drifts 380 px (58 % of its epochs carry
+    bit 16).
+    """
+
+    enabled: bool = True
+    telescopes: tuple[str, ...] = ("ROBO43",)
+    unguided_drift_px: float = 300.0
+    relax_bits: int = 16
+    active_bits: int = 0
+    measured_drift_px: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name in ("relax_bits", "active_bits"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 256:
+                msg = f"flag_relax.{name} must be an integer in [0, 255], got {value!r}"
+                raise ConfigError(msg)
+        for name in ("unguided_drift_px", "measured_drift_px"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                msg = f"flag_relax.{name} must be a finite number >= 0, got {value!r}"
+                raise ConfigError(msg)
+        if isinstance(self.telescopes, str) or not all(isinstance(t, str) for t in self.telescopes):
+            msg = f"flag_relax.telescopes must be a list of strings, got {self.telescopes!r}"
+            raise ConfigError(msg)
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     """Top-level relphot settings."""
 
@@ -945,6 +1002,7 @@ class Settings:
     db: DbSettings = field(default_factory=DbSettings)
     border: BorderSettings = field(default_factory=BorderSettings)
     tails: TailSettings = field(default_factory=TailSettings)
+    flag_relax: FlagRelaxSettings = field(default_factory=FlagRelaxSettings)
 
 
 def _build(cls: type, data: dict[str, Any], origin: str, path: str) -> Any:

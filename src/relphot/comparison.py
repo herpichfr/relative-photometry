@@ -22,6 +22,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from relphot.exceptions import ComparisonError, ConfigError
+from relphot.flagrelax import flags_clean
 from relphot.numeric import (
     fit_noise_floor,
     mad_sigma,
@@ -99,7 +100,8 @@ def select_comparison_pool(
     """Boolean mask, ``(n_stars,)``, of stars usable as comparison candidates.
 
     A pool star has: presence >= ``settings.catalog.min_presence``; ``FLAGS == 0``
-    in every frame it is present in; a NaN-aware median SNR >=
+    in every frame it is present in (the bits of ``settings.flag_relax.active_bits`` are
+    ignored, see :mod:`relphot.flagrelax`); a NaN-aware median SNR >=
     ``settings.comparison.min_snr``; (optionally) no other master star within
     ``settings.comparison.isolation_radius_arcsec``; is not flagged in
     ``variable_mask``; finite, positive flux at aperture ``aper`` wherever present;
@@ -137,7 +139,7 @@ def select_comparison_pool(
     presence_ok = night.presence >= catalog.min_presence
 
     present = night.flags != -1
-    flags_ok = np.all((night.flags == 0) | ~present, axis=1)
+    flags_ok = np.all(flags_clean(night.flags, settings.flag_relax.active_bits) | ~present, axis=1)
 
     finite_snr = np.isfinite(night.snr)
     any_snr = finite_snr.any(axis=1)

@@ -34,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from relphot.config import DbSettings
+from relphot.flagrelax import advisory_bits_text
 from relphot.objflags import (
     NIGHT_VAR_KINDS,
     PLANET_CATALOGS,
@@ -929,26 +930,47 @@ def detection_similar(
     )
 
 
+def _advisory_note(telescope: str | None, settings: dict | None) -> str | None:
+    """The night-level note of an unguided night whose advisory FLAGS bits were accepted (schema
+    v16: ``night.settings -> 'flag_relax'``, written by ``relphot db load-night``), else ``None``.
+
+    "unguided ROBO43: hot-pixel proximity (PSF bit 16) accepted, advisory (frame drift 380 px)".
+    """
+    relax = (settings or {}).get("flag_relax") if isinstance(settings, dict) else None
+    bits = int((relax or {}).get("active_bits") or 0)
+    if not bits:
+        return None
+    text = advisory_bits_text(bits)
+    drift = float((relax or {}).get("measured_drift_px") or 0.0)
+    note = f"unguided {telescope or 'night'}: {text} accepted, advisory"
+    return f"{note} (frame drift {drift:.0f} px)" if drift > 0 else note
+
+
 @app.get("/api/object/{obj_id}/lc")
 def object_lc(obj_id: int, night_id: int):
     with get_ro_conn() as conn, conn.cursor() as cur:
+        has_advisory = column_exists(conn, "lightcurve", "flag_advisory")
         cur.execute(
-            "SELECT frame_index, bjd_tdb, flux, flux_err, flux_raw "
-            "FROM relphot.lightcurve WHERE obj_id = %s AND night_id = %s",
+            "SELECT frame_index, bjd_tdb, flux, flux_err, flux_raw"
+            + (", flag_advisory" if has_advisory else ", NULL")
+            + " FROM relphot.lightcurve WHERE obj_id = %s AND night_id = %s",
             (obj_id, night_id),
         )
         row = cur.fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="no light curve for this object/night")
-        frame_index, bjd_tdb, flux, flux_err, flux_raw = row
+        frame_index, bjd_tdb, flux, flux_err, flux_raw, flag_advisory = row
 
         cur.execute(
-            "SELECT n.label, n.zp, n.zp_source, sn.mag + n.zp FROM relphot.night n "
+            "SELECT n.label, n.zp, n.zp_source, sn.mag + n.zp, n.telescope, n.settings "
+            "FROM relphot.night n "
             "LEFT JOIN relphot.star_night sn ON sn.night_id = n.night_id AND sn.obj_id = %s "
             "WHERE n.night_id = %s",
             (obj_id, night_id),
         )
-        night_label, zp, zp_source, app_mag = cur.fetchone() or (None, None, None, None)
+        night_label, zp, zp_source, app_mag, telescope, night_settings = cur.fetchone() or (
+            None, None, None, None, None, None,
+        )
 
         cur.execute(
             "SELECT frame_index, file_name, airmass FROM relphot.frame "
@@ -974,6 +996,14 @@ def object_lc(obj_id: int, night_id: int):
             "zp": zp,
             "zp_source": zp_source,
             "app_mag": None if app_mag is None else round(app_mag, 4),
+            # schema v16: the relaxed FLAGS bits set at each epoch (0 = none; all 0 for a night
+            # that was not relaxed) and the night's note, null when there is none
+            "flag_advisory": (
+                [int(v or 0) for v in flag_advisory]
+                if flag_advisory is not None
+                else [0] * len(frame_index)
+            ),
+            "advisory_note": _advisory_note(telescope, night_settings),
             **window,
         }
     )

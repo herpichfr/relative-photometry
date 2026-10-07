@@ -204,10 +204,11 @@ def compute_light_curves(
         lc_raw[idx] = reference_result.relative_flux[idx] / ens_star
 
     # Step 2: Determine epoch_ok mask
-    # frame_kept & (night.flags != -1) & ((night.flags & bad_flag_mask) == 0)
+    # frame_kept & (night.flags != -1) & ((night.flags & bad_flag_mask) == 0), where the bits of
+    # an unguided night's advisory relaxation (flag_relax.active_bits, 0 otherwise) are not bad
     frame_kept_exp = reference_result.frame_kept[None, :]  # (1, n_frames)
     flags_present = night.flags != -1  # (n_stars, n_frames)
-    bad_flag_mask = settings.lightcurve.bad_flag_mask
+    bad_flag_mask = settings.lightcurve.bad_flag_mask & ~settings.flag_relax.active_bits
     flags_ok = (night.flags & bad_flag_mask) == 0  # (n_stars, n_frames)
     epoch_ok = frame_kept_exp & flags_present & flags_ok  # (n_stars, n_frames)
 

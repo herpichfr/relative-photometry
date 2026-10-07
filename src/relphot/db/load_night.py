@@ -27,6 +27,12 @@ one, the telescope's measured zero point in ``settings.db.telescope_zp`` (``'mea
 27.85 is the Gaia DR3 G scale, uniform across telescopes); else ``settings.db.assumed_zp``
 (``'assumed'``, 20 mag).
 
+``lightcurve.flag_advisory`` (schema v16) holds, per epoch, the FLAGS bits an unguided night
+accepted as advisory (:mod:`relphot.flagrelax`; the optional ``flag_advisory`` column of
+``*_lightcurves.parquet``, NULL when the night was not relaxed), and ``night.settings ->
+'flag_relax'`` the night's relaxation (``active_bits``, ``measured_drift_px``) as ``ref.npz``
+recorded it.
+
 ``star_night.err_scale`` / ``blended`` come from ``*_starstats.parquet`` (the factor
 ``lc_err`` was inflated by and the neighbour-flag verdict); a product written before error
 inflation existed has neither column and loads them as NULL (read as a factor of 1).
@@ -552,6 +558,13 @@ def load_night(
         config_raw: dict = json.loads(str(data["config_json"]))
     with np.load(ref_npz, allow_pickle=False) as data:
         frame_kept = np.asarray(data["frame_kept"], dtype=bool)
+        ref_config: dict = (
+            json.loads(str(data["config_json"])) if "config_json" in data.files else {}
+        )
+    # an unguided night's advisory FLAGS relaxation, as relphot reference recorded it
+    flag_relax: dict = ref_config.get("flag_relax") or {}
+    if int(flag_relax.get("active_bits") or 0):
+        config_raw["flag_relax"] = flag_relax
 
     n_frames = len(frame_meta)
     if frame_kept.shape[0] != n_frames:
@@ -867,35 +880,53 @@ def load_night(
                 flux_arr = df_lc["lc"].to_numpy(dtype=np.float32)
                 fluxerr_arr = df_lc["lc_err"].to_numpy(dtype=np.float32)
                 fluxraw_arr = df_lc["lc_raw"].to_numpy(dtype=np.float32)
+                has_advisory = "flag_advisory" in df_lc.columns
+                advisory_arr = (
+                    df_lc["flag_advisory"].to_numpy(dtype=np.int16) if has_advisory else None
+                )
 
                 frame_groups = np.split(frame_arr, group_starts[1:])
                 bjd_groups = np.split(bjd_arr, group_starts[1:])
                 flux_groups = np.split(flux_arr, group_starts[1:])
                 fluxerr_groups = np.split(fluxerr_arr, group_starts[1:])
                 fluxraw_groups = np.split(fluxraw_arr, group_starts[1:])
+                advisory_groups = (
+                    np.split(advisory_arr, group_starts[1:])
+                    if advisory_arr is not None
+                    else [None] * len(frame_groups)
+                )
                 group_star_ids = lc_star_ids[group_starts]
 
                 with cur.copy(
                     "COPY relphot.lightcurve "
-                    "(obj_id, night_id, frame_index, bjd_tdb, flux, flux_err, flux_raw) "
-                    "FROM STDIN"
+                    "(obj_id, night_id, frame_index, bjd_tdb, flux, flux_err, flux_raw"
+                    + (", flag_advisory" if has_advisory else "")
+                    + ") FROM STDIN"
                 ) as copy:
-                    for sid, frames, bjds, fluxes, fluxerrs, fluxraws in zip(
+                    for sid, frames, bjds, fluxes, fluxerrs, fluxraws, advisory in zip(
                         group_star_ids, frame_groups, bjd_groups, flux_groups,
-                        fluxerr_groups, fluxraw_groups, strict=True,
+                        fluxerr_groups, fluxraw_groups, advisory_groups, strict=True,
                     ):
-                        copy.write_row(
-                            (
-                                star_to_obj[int(sid)], night_id,
-                                [int(f) for f in frames],
-                                [float(b) for b in bjds],
-                                [float(f) for f in fluxes],
-                                [float(f) for f in fluxerrs],
-                                [float(f) for f in fluxraws],
-                            )
+                        row = (
+                            star_to_obj[int(sid)], night_id,
+                            [int(f) for f in frames],
+                            [float(b) for b in bjds],
+                            [float(f) for f in fluxes],
+                            [float(f) for f in fluxerrs],
+                            [float(f) for f in fluxraws],
                         )
+                        if has_advisory:
+                            row += ([int(a) for a in advisory],)
+                        copy.write_row(row)
                 lightcurve_stars = len(group_star_ids)
                 lightcurve_points = n_lc_rows
+                if has_advisory:
+                    logger.info(
+                        "%s: %d of %d light-curve epochs carry advisory FLAGS bits %d "
+                        "(unguided night)",
+                        night_dir, int(np.count_nonzero(advisory_arr)), n_lc_rows,
+                        int(flag_relax.get("active_bits") or 0),
+                    )
 
             # --- detections + catalog matches + gaia/neighbour from search_metrics ---
             if df_sm is not None:

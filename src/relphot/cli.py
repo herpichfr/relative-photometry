@@ -30,6 +30,7 @@ from relphot.config import Settings, load_settings
 from relphot.cotrend import compute_cbvs, detect_systematic_frames, select_star_epochs
 from relphot.eligibility import star_eligibility
 from relphot.exceptions import ComparisonError, MembersError, RelphotError
+from relphot.flagrelax import resolve_flag_relaxation
 from relphot.ingest import read_catalogs
 from relphot.io import (
     load_lightcurves_npz,
@@ -277,6 +278,8 @@ def _run_reference(args: argparse.Namespace) -> int:
     if night.n_aper == 0:
         logger.error("%s has no apertures", args.night)
         return 1
+    # unguided nights of a configured telescope accept the advisory FLAGS bits (hot-pixel proximity)
+    settings, relax = resolve_flag_relaxation(night, settings)
     aper = (
         args.aper if args.aper is not None else (1 if night.n_aper >= 2 else 0)
     )
@@ -355,6 +358,8 @@ def _run_reference(args: argparse.Namespace) -> int:
 
     print(f"stars: {night.n_stars}, tiles: {tilemap.n_tiles}, aperture: {aper}")
     print(f"candidates: {int(candidates.sum())}")
+    if relax.applied:
+        print(relax.summary())
     print(f"frames kept: {n_kept}/{n_total}")
     n_border_ineligible = int((~eligibility.border.eligible).sum())
     print(f"border-ineligible stars: {n_border_ineligible}")
@@ -394,6 +399,9 @@ def _run_lightcurves(args: argparse.Namespace) -> int:
     if night.n_aper == 0:
         logger.error("%s has no apertures", args.night)
         return 1
+
+    # the same advisory FLAGS relaxation `relphot reference` applied to this night
+    settings, relax = resolve_flag_relaxation(night, settings)
 
     # Determine mag_aper: use the reference settings' aperture if stored
     mag_aper = (
@@ -636,6 +644,8 @@ def _run_lightcurves(args: argparse.Namespace) -> int:
     bright_bin_str = "; ".join(bright_bins) if bright_bins else "N/A"
 
     print(f"stars with light curves: {with_lc}")
+    if relax.applied:
+        print(relax.summary())
     print(f"frames kept: {kept_frames}/{total_frames}")
     print(f"comparison count range: {int(n_comp_min)}-{int(n_comp_max)}")
     print(f"best aperture histogram: {best_hist}")
@@ -701,6 +711,7 @@ def _run_members(args: argparse.Namespace) -> int:
     except RelphotError:
         logger.exception("failed to load config %s", args.config)
         return 1
+    settings, _relax = resolve_flag_relaxation(night, settings)
 
     # Load or recover reference stars
     tile_stars_loaded = load_reference_stars(args.reference)
