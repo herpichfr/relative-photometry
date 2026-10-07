@@ -9,6 +9,7 @@ isolated stars (spread over the detector, best-chi2 half, polynomial of degree 1
 centroid refinement (|shift| <= MAXSHIFT_REF px, else the catalogue position is kept); stamps with a poor core fit get up to
 NPEEL extra sources from the smoothed residual image (companions merged in the master catalogue), fitted jointly with the
 primary.  Pixel weights: ERR plane first, then model-based Poisson variance.  FLAGS bit meaning: see FLAG_DOC.
+fit_frame(xy_off=, refine=False) is the fixed-position mode of run_night.py pass 3: per-star pixel offsets added to the catalogue positions, no refinement.
 """
 import os, sys, time, warnings
 import numpy as np
@@ -310,8 +311,10 @@ def _calibrate_shift(psf, sci, err, dq, X, Y, F, flags, iso, hs, ok, interp, nst
 
 
 def fit_frame(sci_path, fcat_path, dcat_path, psf_path, scale_arcsec, h_override=None, order=0, kmax=30, verbose=False, interp=None,
-              recal=True, affine_shift=True, rows=None, debug=None, extra_xy=None, use_det=True, peel=None):
-    """Returns (DataFrame of per-source results aligned with the rows of the forced catalogue, info dict)."""
+              recal=True, affine_shift=True, rows=None, debug=None, extra_xy=None, use_det=True, peel=None, xy_off=None, refine=None):
+    """Returns (DataFrame of per-source results aligned with the rows of the forced catalogue, info dict).
+    xy_off: optional (n,2) pixel offsets added to the forced-catalogue positions before everything else (shift calibration included);
+    refine: overrides the module switch REFINE (False = no centroid refinement of any source)."""
     t0 = time.time()
     F = pd.read_csv(fcat_path)
     n = len(F)
@@ -323,6 +326,10 @@ def fit_frame(sci_path, fcat_path, dcat_path, psf_path, scale_arcsec, h_override
     out['flags'] = 0
     info = {}
     X = F['X_IMAGE'].values.astype(float) - 1.0; Y = F['Y_IMAGE'].values.astype(float) - 1.0
+    if xy_off is not None:
+        xo = np.asarray(xy_off, dtype=float).reshape(n, 2)
+        X = X + xo[:, 0]; Y = Y + xo[:, 1]
+    do_ref = REFINE if refine is None else bool(refine)
     if psf_path is None or not os.path.exists(psf_path):
         out['flags'] = F_FAIL | F_NONPOS
         info.update(frame_fail=True, twall=time.time() - t0)
@@ -432,7 +439,7 @@ def fit_frame(sci_path, fcat_path, dcat_path, psf_path, scale_arcsec, h_override
             fl = sf.sol[prim]; fe = np.sqrt(sf.cov[prim, prim]) if sf.cov[prim, prim] > 0 else np.nan
             dmin = np.hypot(sf.px - sf.px[prim], sf.py - sf.py[prim]); dmin[prim] = 1e9
             did_ref = False
-            if REFINE and np.isfinite(fe) and fl > SNR_REF * fe and K0 <= KREF and dmin.min() > ISO_REF * fw:
+            if do_ref and np.isfinite(fe) and fl > SNR_REF * fe and K0 <= KREF and dmin.min() > ISO_REF * fw:
                 tot = sf.refine([prim], NIT_REF, MAXSHIFT_REF); did_ref = bool(np.any(tot != 0))
             # core chi2 of the primary and companion search in the residual image
             def core_chi():
@@ -458,7 +465,7 @@ def fit_frame(sci_path, fcat_path, dcat_path, psf_path, scale_arcsec, h_override
                     keep_state = (sf.px.copy(), sf.py.copy())
                     sf.add(xp[kk[1]], yp[kk[0]]); sf.solve()
                     mob = [len(sf.px) - 1]
-                    if REFINE and fl > SNR_REF * fe: mob.append(prim)
+                    if do_ref and fl > SNR_REF * fe: mob.append(prim)
                     sf.refine(mob, NIT_REF, MAXSHIFT_REF)
                     kn = len(sf.px) - 1
                     fnew = sf.sol[kn]; enew = np.sqrt(sf.cov[kn, kn]) if sf.cov[kn, kn] > 0 else np.inf
@@ -468,7 +475,7 @@ def fit_frame(sci_path, fcat_path, dcat_path, psf_path, scale_arcsec, h_override
                     else:
                         sf.drop_last(); sf.set_sources(keep_state[0], keep_state[1]); sf.solve()
                         break
-            if npeel and REFINE:
+            if npeel and do_ref:
                 mob = list(range(K0, len(sf.px))) + ([prim] if fl > SNR_REF * fe else [])
                 sf.refine(mob, NIT_REF + 4, MAXSHIFT_REF)
             if npeel:

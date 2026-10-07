@@ -8,9 +8,10 @@ relphot chain on it. The method, validation and flag design are described in `te
 | File | What |
 |---|---|
 | `psfphot.py` | per-frame PSF fit (`fit_frame`), FLAGS bit definitions (`FLAG_DOC`) |
-| `run_night.py` | per-night fit: SExtractor + PSFEx per frame, pass 1 (companion search on every `pass1_step`-th frame) -> `psf_work/static_extras.csv`, pass 2 (all frames) -> `psf_work/raw/*.pkl` |
+| `run_night.py` | per-night fit: SExtractor + PSFEx per frame, pass 1 (companion search on every `pass1_step`-th frame) -> `psf_work/static_extras.csv`, pass 2 (all frames, per-frame centroid refinement) -> `psf_work/raw_ref/*.pkl` -> per-star fixed position offsets `psf_work/pos_offsets.csv`, pass 3 (all frames, fixed positions, no refinement) -> `psf_work/raw/*.pkl` |
 | `finalize.py` | assigns bit 64, writes the PSF catalogues (`*_proc_forced_catalog.csv`) and the relative `*_proc.fits` links, flag statistics |
 | `clip_lc.py` | sigma-clips outlier epochs of the light curves between `relphot lightcurves` and `relphot search` |
+| `frames_for_relphot.py` | the frame list `relphot ingest` gets: every `psf/*_proc.fits` except the `frame_fail` frames of `finalize.log` |
 | `psf.sex`, `psfex.conf`, `psf.param`, `default.conv` | SExtractor / PSFEx configuration |
 | `psf_night.sh TEL NIGHT` | production driver for one night (resumable, see below) |
 | `rerun_all.sh [TEL:NIGHT ...]` | all nights one after the other, chronologically; stops at the first failure |
@@ -21,12 +22,22 @@ relphot chain on it. The method, validation and flag design are described in `te
 - `psf/` -- PSF catalogues `<stem>_proc_forced_catalog.csv` (production forced format; the PSF flux is in `FLUX_APER_1`, error in
   `FLUXERR_APER_1`; extra columns `CHI2_CORE`, `CHI2_STAMP`, `NSRC_FIT`, `SKY_FIT`, `NPEEL`, `DX_REFINE`, `DY_REFINE`, `FLAGS_APER`,
   `FLUX_APER_PROD_8ARCSEC`), relative links `<stem>_proc.fits -> ../<stem>_proc.fits`, `psf_flag_counts.json`, `psf_flag_mapping.txt`,
-  `PROVENANCE.txt`, `psf_rerun.log`, and `psf_work/` (PSFEx models `psfex/`, `static_extras.csv`, `pass1/`, `raw/` pickles, `log/`).
+  `PROVENANCE.txt`, `psf_rerun.log`, and `psf_work/` (PSFEx models `psfex/`, `static_extras.csv`, `pass1/`, `raw_ref/` (pass 2) and `raw/` (pass 3) pickles, `pos_offsets.csv`, `log/`).
 - `relphot/` -- relphot run on the PSF catalogues (`relphot ingest --photometry forced`), light-curve stem per telescope (below).
 - The old aperture products (`forced/`, old `relphot/`, `*_proc_catalog.csv`, photometry/forced logs, ...) are moved to
   `/mnt/sto01/scratch/aperture/<TEL>/reduced/<night>/`. `*_proc.fits`, `calib`, `raw_calib` are never touched.
 
-## FLAGS (relphot masks `FLAGS & 252`, i.e. bits 4-128)
+## Fixed positions (pass 3, since 2026-10-05)
+
+Pass 2 refines the centroid of bright isolated stars frame by frame, but its gates (SNR > 20, at most 6 sources in the stamp, no
+neighbour within 0.8 FWHM, shift <= 1.2 px) depend on the seeing, and some master positions are off by ~1 px: such a star was refined
+in the good-seeing frames only and its light curve showed two flux levels (`tests/reports/twostep_psf_REPORT.md`). Pass 3 therefore
+fits every frame again with no refinement, each star at its catalogue position plus a fixed sky offset: the median of its pass-2 refined
+offsets over the frames where it was refined (at least `OFF_NMIN` = 3 frames; other stars keep the catalogue position). The offsets are
+in `psf_work/pos_offsets.csv`; `DX_REFINE` / `DY_REFINE` of the catalogues hold the applied offset in px. Nights processed before
+2026-10-05 (T80S up to 20251210, ROBO43 20250911) were not redone and still carry per-frame refined positions.
+
+## FLAGS (relphot masks `FLAGS & 252`, i.e. bits 4-128; bit 16 is only advisory on an unguided ROBO43 night, see below)
 
 | Bit | Meaning |
 |---|---|
@@ -50,6 +61,30 @@ relphot chain on it. The method, validation and flag design are described in `te
 | `relphot search` | (none) | `--snr-threshold 5.5` |
 
 All other relphot steps: `ingest --photometry forced`, `lightcurves` with plots, `clip_lc.py <dir> <stem> 4.0 15`, `search --no-plot`.
+
+## `frame_fail` frames are not given to relphot
+
+A frame whose PSF fit failed (no PSF model; `finalize.py` prints `frame_fail: <stem>` and counts it in `psf_flag_counts.json`) has FLAGS
+bits 32 and 128 on every star, so no star could ever be a reference there. `step_relphot` leaves such frames out of `files_psf.txt`
+(`frames_for_relphot.py`, which also checks the log against `psf_flag_counts.json`) and writes their stems to `relphot/frames_left_out.txt`;
+the driver log says `relphot without N frame_fail frame(s): ...`. The count check of that step is `NF - N`. The other steps still count all
+NF frames (fit pickles, catalogues, links: the frame_fail frames keep their catalogues and links in `psf/`), so the night's `n_frames` in the
+database is NF - N. `psf_redo.sh` (all three modes) applies the same rule in its relphot step, reading `finalize.log` from the staged
+`psf_work/` or, in `relphot` mode, from `$PERM/psf/psf_work/log/`.
+
+## Unguided ROBO43 nights: PSF bit 16 is advisory
+
+The ROBO43 mount is not always guided (no guiding keyword in the headers). A night that drifts hundreds of pixels (`relphot` logs the
+measured drift in `border:`; 20250909: dx range 380 px) puts every star within 1 FWHM of a masked hot pixel in a third to two thirds of the frames, and
+`relphot reference` found 0 candidates (bit 16 in every frame). `[flag_relax]` of the relphot settings (`relphot.flagrelax`) handles it:
+for a night of `telescopes` (default `ROBO43`) whose measured drift (larger of the dx and dy ranges, `border.py`) is at least
+`unguided_drift_px` (default 300 px), the bits in `relax_bits` (default 16) no longer disqualify a reference/comparison star or tail neighbour and
+no longer mask a light-curve epoch. `relphot reference`, `lightcurves` and `members` log `flag relaxation APPLIED: ...` (a WARNING; `psf_night.sh`
+copies it to its log); the resolved bits and the drift are in `ref.npz` / `lc.npz` (`flag_relax`), the epochs that carry the bit in the `flag_advisory`
+column of `<stem>_lightcurves.parquet`. `relphot db load-night` stores them (`lightcurve.flag_advisory`, schema v16, and `night.settings.flag_relax`)
+and the web marks them (orange open diamonds, note "unguided ROBO43: hot-pixel proximity (PSF bit 16) accepted, advisory"). T80S nights and
+guided ROBO43 nights keep the strict rules. An old night is not re-processed; to apply the rule to one, rerun its relphot chain and `relphot db load-night`, then
+`relphot db analyze --keep-vetted`.
 
 ## Running
 

@@ -196,5 +196,6 @@ for b in cnt: print(f'  {b:3d} {P.FLAG_DOC[b][:60]:60s} {cnt[b]:9d} {cnt[b]/ntot
 json.dump(dict(frames=len(stems), frame_fail=nfail_frames, n_epochs=ntot, bits=cnt, rel_thr=REL_THR, chi_rel_sigma=sig, faint_zp=dict(status=zinfo['status'], n_cell=zinfo['n_cell'], n_fit=zinfo['n_fit'], n_ref=zinfo['n_ref'], snr_ceil=float(zinfo['snr_ceil']), uncorrected_frames=int(zfb.sum()), a_std=float(zA.std()))), open(f'{N}/psf_flag_counts.json', 'w'))
 with open(f'{N}/psf_flag_mapping.txt', 'w') as fh:
     fh.write('PSF photometry FLAGS bit mapping (relphot masks FLAGS & 252)\n')
+    fh.write('On nights where relphot applies the unguided-ROBO43 flag relaxation (relphot [flag_relax], default relax_bits 16), bit 16 does not mask the epoch and is stored as an advisory flag\n')
     for b in cnt: fh.write(f'{b:3d}: {P.FLAG_DOC[b]}   [{cnt[b]} / {ntot} source-epochs]\n')
 print(f'FINALIZE_OK frames={len(stems)} frame_fail={nfail_frames}', flush=True)

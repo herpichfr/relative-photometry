@@ -6,8 +6,13 @@ Pass 1 (every pass1_step-th frame): fit with companion search (psfphot.PEEL) and
 (companions added from the residual image + unmatched per-frame detections) are converted to sky coordinates, clustered across the
 pass-1 frames and kept when present in >= 50% of them and not within 1.4" of a master source -> psf_work/static_extras.csv.
 Pass 2 (all frames): fit with that static extra-source list (same sources in every frame, positions via the frame WCS), no per-frame
-companion search -> psf_work/raw/<stem>.pkl.  (A per-frame companion search made the source model differ from frame to frame and
-produced spurious dips in faint light curves.)
+companion search, per-frame centroid refinement of bright isolated stars -> psf_work/raw_ref/<stem>.pkl.  (A per-frame companion search
+made the source model differ from frame to frame and produced spurious dips in faint light curves.)
+Position offsets: per master star (NUMBER), the median sky offset of its pass-2 refined position from the catalogue position over the
+frames where it was refined (>= OFF_NMIN frames) -> psf_work/pos_offsets.csv (NUMBER, n_ref, dxi, deta; arcsec, xi = dRA cos(Dec)).
+Pass 3 (all frames): as pass 2, but every star at its catalogue position + its fixed offset (through each frame's WCS) and no per-frame
+refinement -> psf_work/raw/<stem>.pkl (dx, dy = the applied offset in px).  (The refinement gates depend on the seeing, so a star with a
+~1 px master-position error switched between refined and unrefined frames: two-step light curves, tests/reports/twostep_psf_REPORT.md.)
 
 Environment: PSF_OUT (required) output dir; PSF_PROD (default /mnt/sto01/<TEL>/reduced/<night>) night dir holding <stem>_proc.fits;
 PSF_FORCED (default $PSF_PROD/forced) forced catalogues + forced_reference.csv; PSF_CATDIR (default $PSF_PROD) <stem>_proc_catalog.csv.
@@ -39,18 +44,47 @@ if not N:
 FORCED = os.environ.get('PSF_FORCED', f'{PROD}/forced')
 CATDIR = os.environ.get('PSF_CATDIR', PROD)
 W = f'{N}/psf_work'
-for d in ('psfex', 'raw', 'log', 'pass1'):
+for d in ('psfex', 'raw_ref', 'raw', 'log', 'pass1'):
     os.makedirs(f'{W}/{d}', exist_ok=True)
 STATIC = None
+POSOFF = None      # pass 3: DataFrame indexed by NUMBER with the fixed sky offsets dxi, deta (arcsec)
+OFF_NMIN = 3       # a star gets a fixed offset when it was refined in at least this many pass-2 frames
+
+def frame_offsets(stem):
+    """pixel offsets (n,2) of the forced-catalogue rows of `stem`: the fixed sky offsets POSOFF through the frame WCS (0 for stars without one)"""
+    F = pd.read_csv(f'{FORCED}/{stem}_proc_forced_catalog.csv', usecols=['NUMBER', 'X_IMAGE', 'Y_IMAGE'])
+    off = np.zeros((len(F), 2))
+    if POSOFF is None or not len(POSOFF): return off
+    has = F['NUMBER'].map(POSOFF['dxi']).notna().values & np.isfinite(F['X_IMAGE'].values) & np.isfinite(F['Y_IMAGE'].values)
+    sel = np.nonzero(has)[0]
+    if not len(sel): return off
+    w = WCS(fits.getheader(f'{PROD}/{stem}_proc.fits', 0), relax=True)
+    x0 = F['X_IMAGE'].values[sel]; y0 = F['Y_IMAGE'].values[sel]; num = F['NUMBER'].values[sel]
+    ra0, dec0 = w.all_pix2world(x0, y0, 1)
+    ra1 = ra0 + POSOFF['dxi'].reindex(num).values / 3600.0 / np.cos(np.radians(dec0))
+    dec1 = dec0 + POSOFF['deta'].reindex(num).values / 3600.0
+    x1, y1 = w.all_world2pix(ra1, dec1, 1, quiet=True)
+    d = np.c_[x1 - x0, y1 - y0]
+    d[~np.isfinite(d).all(1)] = 0.0
+    off[sel] = d
+    return off
 
 def dump_atomic(obj, path):
     with open(path + '.tmp', 'wb') as fh:
         pickle.dump(obj, fh)
     os.replace(path + '.tmp', path)
 
+def psf_usable(psfp):
+    """a PSFEx model is usable only if it accepted stars and has PSF_SAMP=1 (psfphot.PSF requirement); empty models have ACCEPTED=0, PSF_SAMP=0"""
+    try:
+        h = fits.getheader(psfp, 1)
+        return int(h.get('ACCEPTED', 0)) > 0 and abs(float(h.get('PSF_SAMP', 0.0)) - 1.0) < 1e-6
+    except Exception:
+        return False
+
 def make_psf(stem):
     cfg = CFG[tel]; psfp = f'{W}/psfex/{stem}.psf'
-    if os.path.exists(psfp): return psfp, 0.0, 0.0, None
+    if os.path.exists(psfp): return (psfp if psf_usable(psfp) else None), 0.0, 0.0, None
     f = f'{PROD}/{stem}_proc.fits'
     t0 = time.time()
     ldac = f'{W}/psfex/{stem}.ldac'
@@ -64,7 +98,7 @@ def make_psf(stem):
                            capture_output=True, timeout=120, cwd=f'{W}/psfex')
         except subprocess.TimeoutExpired:
             pass
-        if os.path.exists(psfp) and os.path.getsize(psfp) > 0:
+        if os.path.exists(psfp) and os.path.getsize(psfp) > 0 and psf_usable(psfp):
             used = sn; break
     if os.path.exists(ldac): os.remove(ldac)
     return (psfp if used else None), t1 - t0, time.time() - t1, used
@@ -79,7 +113,7 @@ def work(args):
         if passno == 1:
             psfphot.ISO_REF = 1.5
             kw = dict(peel=True, use_det=True)
-        else:
+        else:   # passes 2 and 3
             psfphot.ISO_REF = 0.8
             if STATIC is not None and len(STATIC):
                 w = WCS(fits.getheader(f'{PROD}/{stem}_proc.fits', 0), relax=True)
@@ -88,6 +122,9 @@ def work(args):
             else:
                 xy = np.zeros((0, 2))
             kw = dict(peel=False, use_det=False, extra_xy=xy)
+            if passno == 3:
+                off = frame_offsets(stem)
+                kw.update(xy_off=off, refine=False)
         out, info = psfphot.fit_frame(f'{PROD}/{stem}_proc.fits', f'{FORCED}/{stem}_proc_forced_catalog.csv',
                                       f'{CATDIR}/{stem}_proc_catalog.csv', psfp, CFG[tel]['scale'], **kw)
         info.update(stem=stem, t_sex=tse, t_psfex=tpx, minsn=sn, ttotal=time.time() - t0, passno=passno)
@@ -96,7 +133,10 @@ def work(args):
             info = {k: v for k, v in info.items() if k not in ('peel_xy', 'nuis_det_xy')}
         else:
             info = dict(info); info.pop('peel_xy', None); info.pop('nuis_det_xy', None)
-            dump_atomic((out, info), f'{W}/raw/{stem}.pkl')
+            if passno == 3:
+                out['dx'] = out['dx'].values + off[:, 0]; out['dy'] = out['dy'].values + off[:, 1]
+                info['n_offset'] = int((off != 0).any(1).sum())
+            dump_atomic((out, info), f'{W}/{"raw_ref" if passno == 2 else "raw"}/{stem}.pkl')
         return stem, info
     except Exception:
         import traceback
@@ -146,6 +186,36 @@ def build_static(p1stems):
     print(f'static extra sources: {len(agg)} clusters from pass-1 sources, {int((agg.nfr >= np.ceil(0.5*len(p1stems))).sum())} in >=50% of {len(p1stems)} frames, {len(keep)} kept after removing master duplicates (<=1.4")', flush=True)
     return keep
 
+def build_offsets(stems):
+    """per master star: median sky offset (arcsec; xi = dRA cos(Dec), eta = dDec) of its pass-2 refined position over the frames where it
+    was refined; stars refined in fewer than OFF_NMIN frames get none"""
+    parts = []
+    for s in stems:
+        out, info = pickle.load(open(f'{W}/raw_ref/{s}.pkl', 'rb'))
+        F = pd.read_csv(f'{FORCED}/{s}_proc_forced_catalog.csv', usecols=['NUMBER', 'X_IMAGE', 'Y_IMAGE'])
+        if len(F) != len(out) or not (F['NUMBER'].values == out['NUMBER'].values).all():
+            raise RuntimeError(f'build_offsets: {s}: pass-2 rows do not match the forced catalogue')
+        dx = out['dx'].values; dy = out['dy'].values; x0 = F['X_IMAGE'].values; y0 = F['Y_IMAGE'].values
+        sel = (np.isfinite(dx) & np.isfinite(dy) & ((dx != 0) | (dy != 0)) & np.isfinite(x0) & np.isfinite(y0)
+               & ((out['flags'].values & (psfphot.F_FAIL | psfphot.F_NONPOS)) == 0))
+        if not sel.any(): continue
+        w = WCS(fits.getheader(f'{PROD}/{s}_proc.fits', 0), relax=True)
+        ra0, dec0 = w.all_pix2world(x0[sel], y0[sel], 1); ra1, dec1 = w.all_pix2world(x0[sel] + dx[sel], y0[sel] + dy[sel], 1)
+        dra = (ra1 - ra0 + 180.0) % 360.0 - 180.0
+        parts.append(pd.DataFrame({'NUMBER': F['NUMBER'].values[sel], 'dxi': dra * np.cos(np.radians(dec0)) * 3600.0, 'deta': (dec1 - dec0) * 3600.0}))
+    if parts:
+        a = pd.concat(parts, ignore_index=True)
+        po = a.groupby('NUMBER').agg(n_ref=('dxi', 'size'), dxi=('dxi', 'median'), deta=('deta', 'median')).reset_index()
+        po = po[po.n_ref >= OFF_NMIN].reset_index(drop=True)
+    else:
+        po = pd.DataFrame({'NUMBER': np.zeros(0, int), 'n_ref': np.zeros(0, int), 'dxi': np.zeros(0), 'deta': np.zeros(0)})
+    po.to_csv(f'{W}/pos_offsets.csv', index=False)
+    r = np.hypot(po['dxi'].values, po['deta'].values) / CFG[tel]['scale']
+    q = (np.median(r), np.quantile(r, 0.95)) if len(r) else (0.0, 0.0)
+    print(f'position offsets: {len(po)} stars refined in >= {OFF_NMIN} of {len(stems)} pass-2 frames; |offset| median {q[0]:.3f} px, '
+          f'95% {q[1]:.3f} px, {int((r > 0.5).sum())} > 0.5 px', flush=True)
+    return po.set_index('NUMBER')
+
 if __name__ == '__main__':
     stems = sorted(os.path.basename(p)[:-len('_proc_forced_catalog.csv')] for p in glob.glob(f'{FORCED}/*_proc_forced_catalog.csv'))
     if maxf: stems = stems[:maxf]
@@ -168,21 +238,37 @@ if __name__ == '__main__':
     else:
         STATIC = pd.read_csv(f'{W}/static_extras.csv'); print('using existing static_extras.csv', len(STATIC))
     t1 = time.time()
-    todo = [s for s in stems if not os.path.exists(f'{W}/raw/{s}.pkl')]
+    todo = [s for s in stems if not os.path.exists(f'{W}/raw_ref/{s}.pkl')]
     print(tel, night, 'pass 2:', len(todo), 'frames to do', flush=True)
     with ctx.Pool(nproc) as pool:
         for stem, info in pool.imap_unordered(work, [(s, 2) for s in todo]):
             allinfo.append(info)
             if 'error' in info:
                 err2.append(stem); print('ERROR pass 2', stem, info['error'], flush=True)
+            print('P2', stem, {k: (round(v, 1) if isinstance(v, float) else v) for k, v in info.items() if k != 'stem'}, flush=True)
+    if err2:
+        print(f'FRAME_ERRORS pass 2 {len(err2)}: {" ".join(sorted(err2))}', flush=True)
+        sys.exit(1)
+    if not os.path.exists(f'{W}/pos_offsets.csv'):
+        POSOFF = build_offsets(stems)
+    else:
+        POSOFF = pd.read_csv(f'{W}/pos_offsets.csv').set_index('NUMBER'); print('using existing pos_offsets.csv', len(POSOFF))
+    t2 = time.time(); err3 = []
+    todo = [s for s in stems if not os.path.exists(f'{W}/raw/{s}.pkl')]
+    print(tel, night, 'pass 3:', len(todo), 'frames to do', flush=True)
+    with ctx.Pool(nproc) as pool:
+        for stem, info in pool.imap_unordered(work, [(s, 3) for s in todo]):
+            allinfo.append(info)
+            if 'error' in info:
+                err3.append(stem); print('ERROR pass 3', stem, info['error'], flush=True)
             print(stem, {k: (round(v, 1) if isinstance(v, float) else v) for k, v in info.items() if k != 'stem'}, flush=True)
-    print('total wall', time.time() - t0, 'pass1 wall', t1 - t0, 'pass2 wall', time.time() - t1, flush=True)
+    print('total wall', time.time() - t0, 'pass1 wall', t1 - t0, 'pass2 wall', t2 - t1, 'pass3 wall', time.time() - t2, flush=True)
     json.dump(allinfo, open(f'{W}/log/timing_{int(t0)}.json', 'w'), default=str)
     nraw = len(glob.glob(f'{W}/raw/*.pkl'))
     nforced = len(glob.glob(f'{FORCED}/*_proc_forced_catalog.csv')) if not maxf else len(stems)
     bad = False
-    if err2:
-        print(f'FRAME_ERRORS {len(err2)}: {" ".join(sorted(err2))}', flush=True); bad = True
+    if err3:
+        print(f'FRAME_ERRORS {len(err3)}: {" ".join(sorted(err3))}', flush=True); bad = True
     if nraw != nforced:
         print(f'FRAME_COUNT_MISMATCH raw={nraw} forced={nforced}', flush=True); bad = True
     if bad:
