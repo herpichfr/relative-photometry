@@ -509,6 +509,11 @@ def save_lightcurve_table(
         columns["lc_err_raw"] = lc_result.lc_err_raw[si, fj, ak]
     if settings.lightcurve.keep_all_apertures_in_table:
         columns["is_best_aperture"] = ak == best_a[si]
+    active_bits = int(settings.flag_relax.active_bits)
+    if active_bits:
+        # unguided night: the relaxed FLAGS bits set at each kept epoch (0 = none) are advisory;
+        # the column exists only for such a night, `relphot db load-night` stores it
+        columns["flag_advisory"] = (night.flags[si, fj] & active_bits).astype(np.int16)
     table = Table(columns)
 
     # Write to file

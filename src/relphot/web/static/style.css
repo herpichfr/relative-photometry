@@ -206,6 +206,11 @@ tbody tr:nth-child(even) {
     margin-top: 0.4rem;
 }
 
+/* the night-level note of an unguided night whose advisory FLAGS bits were accepted */
+.advisory-note {
+    color: rgb(190, 95, 0);
+}
+
 .warn {
     color: #b00020;
     font-weight: bold;

@@ -30,6 +30,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from relphot.exceptions import ConfigError, ReferenceFrameError
+from relphot.flagrelax import flags_clean
 from relphot.numeric import mad_sigma, nanmedian_quiet, unit_vectors
 
 if TYPE_CHECKING:
@@ -146,7 +147,9 @@ def select_candidates(
     """Boolean mask, ``(n_stars,)``, of stars usable as reference candidates.
 
     A candidate has: presence >= ``settings.catalog.min_presence``; ``FLAGS
-    == 0`` in every frame it is present in; a NaN-aware median SNR >=
+    == 0`` in every frame it is present in (the bits of
+    ``settings.flag_relax.active_bits``, 0 unless the night is relaxed, are ignored: see
+    :mod:`relphot.flagrelax`); a NaN-aware median SNR >=
     ``settings.reference.min_snr``; no other master star within
     ``settings.reference.isolation_radius_arcsec``; is not flagged in
     ``variable_mask``; finite, positive flux at aperture ``aper``
@@ -184,7 +187,7 @@ def select_candidates(
     presence_ok = night.presence >= catalog.min_presence
 
     present = night.flags != -1
-    flags_ok = np.all((night.flags == 0) | ~present, axis=1)
+    flags_ok = np.all(flags_clean(night.flags, settings.flag_relax.active_bits) | ~present, axis=1)
 
     finite_snr = np.isfinite(night.snr)
     any_snr = finite_snr.any(axis=1)
@@ -289,7 +292,11 @@ def assess_frame_quality(
 
     flux_a = night.flux[:, :, aper]
     present = night.flags != -1
-    valid = (night.flags == 0) & np.isfinite(flux_a) & (flux_a > 0)
+    valid = (
+        flags_clean(night.flags, settings.flag_relax.active_bits)
+        & np.isfinite(flux_a)
+        & (flux_a > 0)
+    )
     coverage = valid.sum(axis=1) >= _QUALITY_MIN_COVERAGE * n_frames
     pool = np.nonzero(np.asarray(candidates, dtype=bool) & coverage)[0]
     if pool.size < 20 or n_frames < 3:
@@ -386,7 +393,7 @@ def select_reference_frames_and_stars(
     # valid[i,j]: FLAGS == 0 and finite, positive flux at EVERY aperture, since
     # S_t chosen here is reused unchanged for every aperture's reference.
     flux_ok = np.all(np.isfinite(night.flux) & (night.flux > 0), axis=2)
-    valid_i_j = (night.flags == 0) & flux_ok
+    valid_i_j = flags_clean(night.flags, settings.flag_relax.active_bits) & flux_ok
 
     # Frame-dropping loop
     max_drop = int(np.floor(ref.max_dropped_frame_fraction * n_frames))

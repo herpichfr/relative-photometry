@@ -30,6 +30,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.spatial import cKDTree
 
+from relphot.flagrelax import flags_clean
 from relphot.numeric import mad_sigma, nanmedian_quiet
 
 if TYPE_CHECKING:
@@ -96,14 +97,19 @@ def _tail_aperture(night: MatchedNight, settings: TailSettings) -> int:
 
 
 def tail_residuals(
-    night: MatchedNight, aper: int, settings: TailSettings, chunk: int = 4000
+    night: MatchedNight,
+    aper: int,
+    settings: TailSettings,
+    chunk: int = 4000,
+    relax_bits: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """Detrended, sigma-normalised, frame-noise-scaled residuals of every evaluated star.
 
     Returns ``(z, frame_noise, n_valid)``: ``z`` is ``(n_stars, n_frames)`` with NaN for
     unevaluated stars and invalid epochs, ``frame_noise`` ``(n_frames,)``, ``n_valid``
     ``(n_stars,)``. Returns None when fewer than ``n_neighbours + 1`` stars qualify as
-    neighbours (``pool_min_snr``, FLAGS == 0 wherever present) or no star can be evaluated.
+    neighbours (``pool_min_snr``, FLAGS == 0 wherever present, the bits ``relax_bits`` ignored)
+    or no star can be evaluated.
     """
     n, n_f = night.n_stars, night.n_frames
     window = max(3, int(settings.window))
@@ -112,7 +118,8 @@ def tail_residuals(
 
     flux = night.flux[:, :, aper].astype(np.float64)
     present = night.flags != -1
-    valid = (night.flags == 0) & np.isfinite(flux) & (flux > 0)
+    clean = flags_clean(night.flags, relax_bits)
+    valid = clean & np.isfinite(flux) & (flux > 0)
     n_valid = valid.sum(axis=1)
     log_flux = np.where(valid, np.log(np.where(valid, flux, 1.0)), np.nan)
     lq = log_flux - nanmedian_quiet(log_flux, axis=1)[:, None]
@@ -121,7 +128,7 @@ def tail_residuals(
     enough = (n_valid >= settings.min_epochs) & np.isfinite(night.x) & np.isfinite(night.y)
     pool = (
         enough
-        & np.all((night.flags == 0) | ~present, axis=1)
+        & np.all(clean | ~present, axis=1)
         & (snr >= settings.pool_min_snr)
     )
     evaluated = enough & (snr >= settings.min_snr)
@@ -156,8 +163,13 @@ def tail_residuals(
     return z / frame_noise[None, :], frame_noise, n_valid
 
 
-def tail_eligibility(night: MatchedNight, settings: TailSettings) -> TailInfo:
+def tail_eligibility(
+    night: MatchedNight, settings: TailSettings, relax_bits: int = 0
+) -> TailInfo:
     """Compute the night-level tail screen (see the module docstring).
+
+    ``relax_bits``: FLAGS bits ignored when choosing the neighbour stars and the valid epochs
+    (``flag_relax.active_bits``, see :mod:`relphot.flagrelax`); 0 is the strict rule.
 
     Disabled nights, and nights with too few bright neighbours, return every star
     eligible with ``enabled=False``.
@@ -180,7 +192,7 @@ def tail_eligibility(night: MatchedNight, settings: TailSettings) -> TailInfo:
         return off
     if night.n_aper == 0:
         return off
-    out = tail_residuals(night, aper, settings)
+    out = tail_residuals(night, aper, settings, relax_bits=relax_bits)
     if out is None:
         logger.warning("tail cut skipped: too few bright neighbour stars")
         return off

@@ -1643,6 +1643,29 @@ function edgeClipTrace(lc, x, yOf, events) {
   };
 }
 
+// The epochs that carry a relaxed (advisory) FLAGS bit (`flag_advisory` of schema v16: on an unguided
+// night 16 = a hot or bad pixel within one PSF FWHM, the flux is valid): open orange diamonds on top
+// of their points, or null when the night has none.
+function advisoryTrace(lc, x, yOf) {
+  const adv = lc.flag_advisory || [];
+  const xs = [];
+  const ys = [];
+  lc.flux.forEach((f, i) => {
+    if (adv[i] && Number.isFinite(f)) {
+      xs.push(x[i]);
+      ys.push(yOf(f));
+    }
+  });
+  if (xs.length === 0) return null;
+  const union = adv.reduce((a, b) => a | (b || 0), 0);
+  const what = union === 16 ? "hot-pixel proximity (PSF bit 16)" : `PSF FLAGS bits ${union}`;
+  return {
+    x: xs, y: ys, type: "scatter", mode: "markers",
+    marker: { symbol: "diamond-open", size: 10, color: "rgb(230,120,0)", line: { width: 1.5, color: "rgb(230,120,0)" } },
+    name: `advisory: ${what}, ${xs.length} epochs`, hoverinfo: "x+y+name",
+  };
+}
+
 // ---------------------------------------------------------------------
 // Residuals (obs - model) of the fitted trapezoid, in a small panel under the light curve
 // ---------------------------------------------------------------------
@@ -1814,6 +1837,9 @@ function plotNightLc(nightId, lc) {
   for (const ev of fitted) traces.push(trapezoidTrace(ev, baseline, yOf));
   const clipTrace = edgeClipTrace(lc, x, yOf, nightEvents);
   if (clipTrace) traces.push(clipTrace);
+  const advisory = advisoryTrace(lc, x, yOf);
+  if (advisory) traces.push(advisory);
+  $("lc-advisory-note").textContent = lc.advisory_note || "";
   // no trapezoid fit on this night (e.g. not analysed since the night was reloaded): the search detection's box, labelled so it is not mistaken for a fit
   const transit = nightEvents.length ? null : bestTransitForNight(nightId);
   if (transit) {
@@ -1888,6 +1914,7 @@ async function loadCombinedLc() {
 // mean magnitude (`app_mag`) as its level.
 function plotCombinedLc(lc) {
   $("lc-ratios-note").textContent = "";
+  $("lc-advisory-note").textContent = "";
   const tied = lc.mode === "tied-mag";
   const useMag = lcUnit() === "mag" && (!tied || (lc.zp !== null && lc.zp !== undefined));
   const sortedValues = lc.value.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);

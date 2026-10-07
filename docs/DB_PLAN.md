@@ -158,7 +158,13 @@ default true). On T80S 20251104-06 the cut keeps ~97 % of stars.
   blended bool /* neighbour/blend flags set in enough kept frames */, pk (obj_id, night_id))`;
   unique (night_id, star_id).
 - `lightcurve(obj_id, night_id, pk (obj_id, night_id) fk star_night, frame_index smallint[],
-  bjd_tdb float8[], flux real[], flux_err real[], flux_raw real[])`  — kept epochs only, best aperture.
+  bjd_tdb float8[], flux real[], flux_err real[], flux_raw real[], flag_advisory smallint[])`  — kept epochs
+  only, best aperture. `flag_advisory` (schema v16) is parallel to `frame_index`: the FLAGS bits an unguided night
+  accepted as advisory at that epoch (0 = none, 16 = a hot pixel within 1 PSF FWHM); NULL when the night was not
+  relaxed (every night loaded before v16, T80S, guided ROBO43). Whether and why a night was relaxed is
+  `night.settings -> 'flag_relax'` (`active_bits`, `measured_drift_px`; `relphot.flagrelax`, `[flag_relax]`
+  setting: ROBO43 and a measured frame drift >= 300 px). The web draws those epochs as orange open diamonds and
+  shows "unguided ROBO43: hot-pixel proximity (PSF bit 16) accepted, advisory".
 - `detection(det_id bigserial pk, obj_id fk, night_id fk null, mn_run_id fk null,
   kind text check in ('transit','variable','internight','ls_periodic','bls','recurrent'),
   snr real, depth real, tc_bjd_tdb float8, duration_h real, tier smallint, flags text,

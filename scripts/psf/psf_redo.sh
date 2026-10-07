@@ -237,8 +237,15 @@ step_swap_psf() {
 step_relphot() {
   rm -rf "$STG/relphot"                                   # always start fresh: clip_lc.py would reuse an old lc/preclip/
   mkdir -p "$STG/relphot/lc" && cd "$STG/relphot" || return 1
-  ls "$PERM"/psf/*_proc.fits > files_psf.txt              # permanent paths (the NEW catalogues are already in place): night.npz and the DB frame.file_path hold them
-  [ "$(wc -l < files_psf.txt)" -eq "$NF" ] || { log "files_psf.txt has $(wc -l < files_psf.txt) lines != NF $NF"; return 1; }
+  # permanent paths (the NEW catalogues are already in place: night.npz and the DB frame.file_path hold them), without the frames whose PSF fit failed
+  # (finalize.log "frame_fail: <stem>": no PSF model, every star has FLAGS 32+128, so no frame can give them a reference); same rule as psf_night.sh
+  local fin=$STG/psf/psf_work/log/finalize.log nfail
+  [ -f "$fin" ] || fin=$PERM/psf/psf_work/log/finalize.log
+  python "$CODE/frames_for_relphot.py" "$PERM/psf" "$fin" files_psf.txt frames_left_out.txt --counts-json "$PERM/psf/psf_flag_counts.json" >> "$LOG" 2>&1 \
+    || { log "frames_for_relphot.py failed (finalize log $fin)"; return 1; }
+  nfail=$(wc -l < frames_left_out.txt)
+  [ "$(wc -l < files_psf.txt)" -eq $((NF - nfail)) ] || { log "files_psf.txt has $(wc -l < files_psf.txt) lines != NF $NF - $nfail frame_fail"; return 1; }
+  [ "$nfail" -eq 0 ] || log "relphot without $nfail frame_fail frame(s): $(tr '\n' ' ' < frames_left_out.txt)"
   local rc
   rp() { echo "== $(date +%T) $*"; local t0=$SECONDS; "$@"; local r=$?; echo "   [$((SECONDS - t0)) s] exit $r"; [ $r -eq 0 ] || echo "RELPHOT_FAIL: $1 $2"; return $r; }
   {
