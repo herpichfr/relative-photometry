@@ -1687,6 +1687,62 @@ function quantileSorted(sorted, q) {
   return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
 }
 
+// The moving-box median drawn over a light curve: the box, in points.
+const LC_MEDIAN_BOX = 10;
+
+// The running median of y(x) over a box of `box` consecutive points (after sorting by x; pairs with
+// a non-finite x or y are dropped): [{x, y, n}], n the points of the window; [] with fewer than two
+// usable points. A window centre sits on a point (odd box) or between two (even box), one step of
+// one point apart, and its window is symmetric about the centre: the full box in the interior, but
+// shrinking toward the start and the end (down to 2 points for an even box, 1 for an odd one)
+// instead of being cut off on one side only. A one-sided window would be centred away from where
+// the line is plotted and lag (bias) a sloped curve; the symmetric one stays centred, at the price
+// of more scatter near the edges. Nothing is padded or extrapolated. The window's x is its median
+// time, the x of the centre point (the mean of the two middle ones for an even window).
+function runningMedian(x, y, box) {
+  const pts = [];
+  for (let i = 0; i < x.length; i++) {
+    if (Number.isFinite(x[i]) && Number.isFinite(y[i])) pts.push([x[i], y[i]]);
+  }
+  const n = pts.length;
+  if (n < 2) return [];
+  pts.sort((a, b) => a[0] - b[0]);
+  const h0 = box % 2 === 0 ? 0.5 : 0;
+  const out = [];
+  for (let c = h0; c <= n - 1 - h0; c += 1) {
+    const size = Math.min(box, 2 * c + 1, 2 * (n - 1 - c) + 1);
+    const half = (size - 1) / 2;
+    const ys = pts.slice(c - half, c + half + 1).map((p) => p[1]).sort((a, b) => a - b);
+    const xc = Number.isInteger(c) ? pts[c][0] : (pts[c - 0.5][0] + pts[c + 0.5][0]) / 2;
+    out.push({ x: xc, y: quantileSorted(ys, 0.5), n: size });
+  }
+  return out;
+}
+
+// The running-median points of `runningMedian` as Plotly traces, dark lines over the data: the part
+// with the full box solid, the edge parts, where the box has shrunk, dashed in the same colour. A
+// dashed part starts or ends at the solid part's end point, so the line has no gap. `toY` maps a
+// median to the plotted value; `legend` puts the one legend entry (the solid part's, else the
+// first) on this call's traces, `meta` is the click handler's night.
+function runningMedianTraces(med, toY, legend, meta) {
+  if (med.length === 0) return [];
+  const full = med.map((p, i) => (p.n === LC_MEDIAN_BOX ? i : -1)).filter((i) => i >= 0);
+  const last = med.length - 1;
+  const parts = full.length
+    ? [[0, full[0], "dash"], [full[0], full[full.length - 1], "solid"], [full[full.length - 1], last, "dash"]]
+    : [[0, last, "dash"]];
+  return parts.filter(([lo, hi, dash]) => dash === "solid" || hi > lo).map(([lo, hi, dash]) => {
+    const part = med.slice(lo, hi + 1);
+    return {
+      x: part.map((p) => p.x), y: part.map((p) => toY(p.y)), type: "scatter", mode: "lines",
+      line: { color: "rgb(20,20,20)", width: 2, dash },
+      text: part.map((p) => `running median of ${p.n} points`), hoverinfo: "x+y+text",
+      name: `running median (${LC_MEDIAN_BOX} points)`, legendgroup: "running-median",
+      showlegend: legend && (dash === "solid" || full.length === 0), meta,
+    };
+  });
+}
+
 // Mean and the 16th and 84th percentiles (the +-1 sigma band of a normal distribution) of the
 // residuals; null with fewer than two of them.
 function residualStats(values) {
@@ -1806,6 +1862,11 @@ function plotNightLc(nightId, lc) {
   const shapes = [];
   const ratioTraces = ratioTracesOf(lc, x, yOf);
   const traces = [...ratioTraces, trace];
+  // the moving-box median of the flux, over the points; the same transform as the curve
+  if ($("lc-median-check").checked) {
+    const med = runningMedian(x, lc.flux.map((f) => (f > 0 ? f : NaN)), LC_MEDIAN_BOX);
+    traces.push(...runningMedianTraces(med, yOf, true, { night_id: nightId }));
+  }
   const annotations = [];
   const ratios = ratioTraces.length ? lc.ratios : null;
   $("lc-ratios-note").textContent = ratios
@@ -1950,6 +2011,16 @@ function plotCombinedLc(lc) {
     text: bucket.text, hoverinfo: "x+y+text",
     marker: { size: 5 }, name: bucket.label, meta: { night_id: bucket.night_id },
   }));
+  // one moving-box median per night, never across nights, on the displayed values; one legend entry
+  if ($("lc-median-check").checked) {
+    let legend = true;
+    for (const bucket of byNight.values()) {
+      const part = runningMedianTraces(runningMedian(bucket.x, bucket.y, LC_MEDIAN_BOX), (v) => v,
+        legend, { night_id: bucket.night_id });
+      if (part.length) legend = false;
+      traces.push(...part);
+    }
+  }
   const layout = {
     xaxis: { title: { text: "BJD_TDB - 2460000" } },
     yaxis: {
@@ -3525,6 +3596,7 @@ function init() {
       else plotNightLc(v.nightId, v.lc);
     });
   }
+  $("lc-median-check").addEventListener("change", replotLightcurve);
   $("lc-unit-select").addEventListener("change", () => {
     replotLightcurve();
     if (state.tileView) {
