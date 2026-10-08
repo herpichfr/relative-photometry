@@ -2454,6 +2454,74 @@ console.log(JSON.stringify(out));
     assert out["mag"]["y"] == pytest.approx([0.0], abs=1e-12)  # same transform on obs and model
 
 
+def test_front_end_running_median_is_numerically_right() -> None:
+    """Run `runningMedian` of app.js under node (skipped without node): symmetric windows that
+    shrink toward the edges, centred on the plotted x, so a linear trend has no edge bias."""
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    js = (resources.files("relphot.web") / "static" / "app.js").read_text()
+    src = "\n".join(_js_function_body(js, name) for name in ("quantileSorted", "runningMedian"))
+    script = src + """
+const xs = Array.from({ length: 12 }, (_, i) => i);
+const spike = xs.map((v) => (v === 5 ? 100 : v));
+const out = {
+  lin: runningMedian(xs, xs, 10),
+  spike: runningMedian(xs, spike, 10),
+  odd: runningMedian([0, 1, 2, 3, 4], [5, 1, 4, 2, 3], 3),
+  dirty: runningMedian([3, NaN, 1, 2, 4, 0, 5], [30, 7, 10, null, 40, 0, undefined], 3),
+  one: runningMedian([1], [1], 10),
+  none: runningMedian([1, 2, NaN], [NaN, 1, 1], 10),
+  short: runningMedian([0, 1, 2], [0, 1, 2], 10),
+};
+console.log(JSON.stringify(out));
+"""
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+    out = json.loads(done.stdout)
+    lin = out["lin"]  # 12 points, even box of 10: 11 centres between consecutive points
+    assert [p["n"] for p in lin] == [2, 4, 6, 8, 10, 10, 10, 8, 6, 4, 2]
+    assert [p["x"] for p in lin] == pytest.approx([k + 0.5 for k in range(11)])
+    assert [p["y"] for p in lin] == pytest.approx([k + 0.5 for k in range(11)])  # no edge bias
+    spike = out["spike"]  # the point 5 (value 100) is an outlier: the median ignores it
+    assert spike[5]["y"] == pytest.approx(6.5)  # window 1..10 -> 1,2,3,4,6,7,8,9,10,100 -> (6+7)/2
+    assert spike[0]["y"] == pytest.approx(0.5)  # window 0,1
+    assert spike[4]["y"] == pytest.approx(5.0)  # window 0..9: 0,1,2,3,4,6,7,8,9,100 -> (4+6)/2
+    odd = out["odd"]  # odd box of 3 on 5 points: windows of 1, 3, 3, 3, 1 points on the points
+    assert [p["n"] for p in odd] == [1, 3, 3, 3, 1]
+    assert [p["x"] for p in odd] == [0, 1, 2, 3, 4]
+    assert [p["y"] for p in odd] == pytest.approx([5, 4, 2, 3, 3])
+    # non-finite pairs dropped, the rest sorted by x: (0,0) (1,10) (3,30) (4,40)
+    assert [p["x"] for p in out["dirty"]] == [0, 1, 3, 4]
+    assert [p["n"] for p in out["dirty"]] == [1, 3, 3, 1]
+    assert [p["y"] for p in out["dirty"]] == pytest.approx([0, 10, 30, 40])
+    assert out["one"] == [] and out["none"] == []  # fewer than two usable points
+    assert [p["n"] for p in out["short"]] == [2, 2]  # fewer points than the box: all edge windows
+
+
+def test_front_end_draws_a_running_median_over_the_light_curves() -> None:
+    """The Light curves panel has the toggle; the night and the combined plot draw the median
+    (the latter per night) through one helper."""
+    js = (resources.files("relphot.web") / "static" / "app.js").read_text()
+    html = (resources.files("relphot.web") / "static" / "index.html").read_text()
+    assert 'id="lc-median-check" checked' in html
+    assert "const LC_MEDIAN_BOX = 10;" in js
+    assert '$("lc-median-check").addEventListener("change", replotLightcurve)' in js
+    night = _js_function_body(js, "plotNightLc")
+    assert '$("lc-median-check").checked' in night and "runningMedianTraces(med, yOf" in night
+    assert "runningMedian(x, lc.flux.map" in night
+    combined = _js_function_body(js, "plotCombinedLc")
+    assert '$("lc-median-check").checked' in combined and "runningMedianTraces(" in combined
+    assert "runningMedian(bucket.x, bucket.y, LC_MEDIAN_BOX)" in combined
+    helper = _js_function_body(js, "runningMedianTraces")
+    assert 'dash === "solid"' in helper and 'legendgroup: "running-median"' in helper
+
+
 def _insert_guided_estimate(test_conn, obj_id: int, **kw) -> int:
     values = {
         "method": "LS-guided", "input": "tied", "night_ids": [1, 2], "n_nights": 2,
