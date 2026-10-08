@@ -39,7 +39,8 @@ is: literature
 cannot beat a catalogued one: on T80S 20251104-06, 384 of 386 significant
 combined-LS peaks of catalogued variables disagreed with the literature
 period; ``period_err`` is the catalogue's error, possibly NULL); else the
-object's best ``relphot.period_estimate`` (largest ``n_nights``, then latest)
+object's best ``relphot.period_estimate`` (largest ``n_nights``, then latest; never one fitted
+on a night a person VAR-rejected)
 when its fap <= ``ls_fap_threshold`` -> ``'LS'`` (``period_err`` and
 ``period_n_nights`` from it; the FAP gate tests significance, not
 precision; a ``method = 'LS'`` estimate only -- a user-guided ``'LS-guided'`` one never sets
@@ -96,7 +97,7 @@ best_transit AS (
 var_amp AS (
     SELECT d.obj_id, MAX(d.amplitude) AS amplitude
     FROM relphot.detection d JOIN target t ON t.obj_id = d.obj_id
-    WHERE d.kind = 'variable'
+    WHERE d.kind = 'variable' AND COALESCE(d.status, 'UNCONFIRMED') <> 'REJECTED'
     GROUP BY d.obj_id
 ),
 cm_agg AS (

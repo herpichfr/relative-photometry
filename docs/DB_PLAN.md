@@ -60,6 +60,14 @@ Status: agreed with the user 2026-09-28. This file is the spec for `relphot db` 
   `relphot db analyze` (no `--all`) re-targets an object whose `var_reviewed_at` is newer than its oldest
   periodogram, so its LS + Fourier period estimate and the `VARIABILITY` check of its nights are redone once
   (the fit writes new periodograms; it is not retried until the verdict changes again or new data arrive).
+  A night's VAR verdict REJECTED means that night's photometry is not reliable for variability, not that the
+  star is not a variable: that night's light curve is left out of the object's combined periodogram, period
+  estimates (`period_estimate.night_ids` lists the nights used; an older estimate fitted on it is skipped by the
+  PERIOD choice and by the `VARIABILITY` rule's confirmed period), guided estimates (unless that single night is
+  asked for) and the `VARIABILITY` fold, and its auto variability events are rejected; `is_var` and the other nights
+  are untouched. CONFIRMED on any night makes the object a variable, fitted on all its other nights (core and
+  loose). The web greys a rejected night on the combined and phase plots and leaves it out of the Fourier model;
+  `PATCH is_var=true` confirms every night but those already rejected.
 - The per-night search no longer drops a transit event because the star is also variable (or a known
   variable of a disqualifying type): the event stays a candidate and carries the informational
   `ON_VARIABLE` flag (it never changes the tier). TOO_DEEP events still route to variables.

@@ -4243,6 +4243,13 @@ def test_object_var_shorthand_follows_to_the_variability_events(client, test_con
     stamp = _var_reviewed_at(test_conn, obj)
     assert stamp is not None
 
+    # "a variable" does not undo a person's rejection of a night (its photometry is unreliable):
+    # the rejected nights stay rejected until the verdicts are reset to auto
+    assert test_client.patch(f"/api/object/{obj}", json={"is_var": True}).status_code == 200
+    assert _det_status(test_conn, det) == "REJECTED"
+    assert [r[2] for r in _exop_rows(test_conn, obj)] == ["REJECTED", "REJECTED"]
+    assert test_client.patch(f"/api/object/{obj}", json={"var_source": "auto"}).status_code == 200
+    assert _det_status(test_conn, det) == "UNCONFIRMED"
     assert test_client.patch(f"/api/object/{obj}", json={"is_var": True}).status_code == 200
     assert _det_status(test_conn, det) == "CONFIRMED"
     assert _var_reviewed_at(test_conn, obj) > stamp
@@ -4346,3 +4353,65 @@ def test_a_verdict_leaves_a_manual_period_and_its_error_alone(client, test_conn)
         f"/api/object/{obj}/night/{night}/review", json={"var": "CONFIRMED"}
     ).status_code == 200
     assert _object_period(test_conn, obj) == (5.0, "manual", 0.01, 2)
+
+
+# --------------------------------------------------------------------------
+# a night a person VAR-rejected: greyed on the plots, left out of the fit
+# --------------------------------------------------------------------------
+
+
+def test_a_var_rejected_night_is_flagged_and_left_out_of_the_phase_model(
+    client, test_conn
+) -> None:
+    test_client, ids = client
+    obj = ids["obj_var"]
+    before = test_client.get(f"/api/object/{obj}/phase").json()
+    assert before["var_rejected"] == [False] * 6 and before["model"] is not None
+    assert [c["key"] for c in before["period_candidates"]] == ["period", "estimate", "literature"]
+
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.user_night_review (obj_id, night_id, var_verdict) "
+            "VALUES (%s, %s, 'REJECTED')",
+            (obj, ids["night2"]),
+        )
+    test_conn.commit()
+    after = test_client.get(f"/api/object/{obj}/phase").json()
+    assert len(after["bjd_tdb"]) == 6  # still on the diagram
+    assert after["var_rejected"] == [n == ids["night2"] for n in after["night_id"]]
+    assert sum(after["var_rejected"]) == 3
+    assert after["model"] is None  # three points of one night: under-determined
+    assert after["phase_coverage"] <= 3 / 20 + 1e-9
+    # the LS estimate of the fixture used the rejected night: no longer a candidate
+    assert [c["key"] for c in after["period_candidates"]] == ["period", "literature"]
+
+    combined = test_client.get(f"/api/object/{obj}/lc/combined").json()
+    assert combined["var_rejected"] == after["var_rejected"]
+    other = test_client.get(f"/api/object/{ids['obj_var2']}/lc/combined").json()
+    assert other["var_rejected"] == [False] * len(other["night_id"])
+
+
+def test_patch_is_var_true_keeps_the_var_rejected_nights_rejected(client, test_conn) -> None:
+    test_client, ids = client
+    obj, night1, night2 = ids["obj_var2"], ids["night1"], ids["night2"]
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.user_night_review (obj_id, night_id, var_verdict) "
+            "VALUES (%s, %s, 'REJECTED')",
+            (obj, night1),
+        )
+    test_conn.commit()
+
+    resp = test_client.patch(f"/api/object/{obj}", json={"is_var": True})
+    assert resp.status_code == 200 and resp.json()["is_var"] is True
+    assert _review_rows(test_conn, obj) == [
+        (night1, None, "REJECTED", None), (night2, None, "CONFIRMED", None),
+    ]
+    # ... while "not a variable" rejects every night
+    assert test_client.patch(f"/api/object/{obj}", json={"is_var": False}).status_code == 200
+    assert [row[2] for row in _review_rows(test_conn, obj)] == ["REJECTED", "REJECTED"]
+
+
+def test_front_end_greys_the_var_rejected_nights() -> None:
+    js = (resources.files("relphot.web") / "static" / "app.js").read_text()
+    assert "var_rejected" in js and "VAR-rejected" in js and "VAR_REJECTED_COLOR" in js

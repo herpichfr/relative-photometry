@@ -1970,6 +1970,10 @@ async function loadCombinedLc() {
   plotCombinedLc(lc);
 }
 
+// A night a person VAR-rejected (`var_rejected` of the combined and phase payloads) stays on the plots,
+// greyed: its photometry is not reliable for variability, so the fits leave it out.
+const VAR_REJECTED_COLOR = "#aaaaaa";
+
 // The combined curve: tied, `value` is the tie-calibrated magnitude (+ the anchor night's zero
 // point = apparent); untied, it is flux over the night's median, given the night's apparent
 // mean magnitude (`app_mag`) as its level.
@@ -1998,7 +2002,12 @@ function plotCombinedLc(lc) {
   const byNight = new Map();
   for (let i = 0; i < lc.bjd_tdb.length; i++) {
     const key = lc.night_id[i];
-    if (!byNight.has(key)) byNight.set(key, { x: [], y: [], err: [], text: [], label: lc.night_label[i], night_id: key });
+    if (!byNight.has(key)) {
+      byNight.set(key, {
+        x: [], y: [], err: [], text: [], label: lc.night_label[i], night_id: key,
+        rejected: !!(lc.var_rejected && lc.var_rejected[i]),
+      });
+    }
     const bucket = byNight.get(key);
     bucket.x.push(lc.bjd_tdb[i] - 2460000);
     bucket.y.push(yOf(i));
@@ -2009,7 +2018,9 @@ function plotCombinedLc(lc) {
     x: bucket.x, y: bucket.y, type: "scatter", mode: "markers",
     error_y: { type: "data", array: bucket.err, visible: true },
     text: bucket.text, hoverinfo: "x+y+text",
-    marker: { size: 5 }, name: bucket.label, meta: { night_id: bucket.night_id },
+    marker: bucket.rejected ? { size: 5, color: VAR_REJECTED_COLOR } : { size: 5 },
+    name: bucket.rejected ? `${bucket.label} (VAR-rejected)` : bucket.label,
+    meta: { night_id: bucket.night_id },
   }));
   // one moving-box median per night, never across nights, on the displayed values; one legend entry
   if ($("lc-median-check").checked) {
@@ -2818,7 +2829,11 @@ function phaseTraces(ph, t0, wide) {
   const byNight = new Map();
   for (let i = 0; i < ph.bjd_tdb.length; i++) {
     const key = ph.night_label[i];
-    if (!byNight.has(key)) byNight.set(key, { x: [], y: [], err: [], text: [] });
+    if (!byNight.has(key)) {
+      byNight.set(key, {
+        x: [], y: [], err: [], text: [], rejected: !!(ph.var_rejected && ph.var_rejected[i]),
+      });
+    }
     const b = byNight.get(key);
     const x = phaseOf(ph.bjd_tdb[i], t0, ph.period);
     const shifts = wide ? [x, ...(x >= 0.75 ? [x - 1] : []), ...(x < 0.25 ? [x + 1] : [])] : [x];
@@ -2832,9 +2847,11 @@ function phaseTraces(ph, t0, wide) {
     }
   }
   return Array.from(byNight.entries()).map(([label, b]) => ({
-    x: b.x, y: b.y, type: "scatter", mode: "markers", name: label || "",
+    x: b.x, y: b.y, type: "scatter", mode: "markers",
+    name: b.rejected ? `${label || ""} (VAR-rejected)` : label || "",
     error_y: { type: "data", array: b.err, visible: true },
-    marker: { size: 5 }, text: b.text, hoverinfo: "x+y+text",
+    marker: b.rejected ? { size: 5, color: VAR_REJECTED_COLOR } : { size: 5 },
+    text: b.text, hoverinfo: "x+y+text",
   }));
 }
 

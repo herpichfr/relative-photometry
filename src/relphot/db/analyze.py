@@ -70,6 +70,13 @@ and combined LS, period estimates) but not in the transit work: it is left out o
 and of the matching-transit pairs, and a night of the object missing from that run's tie rows
 is tolerated when it is loose (the tied series then simply omits it).
 
+A night a person VAR-rejected for the object (``user_night_review.var_verdict = 'REJECTED'``: the
+photometry of that night is not reliable for variability) stays in the object's per-night
+periodograms and in the transit work, but is left out of everything that fits the object's
+variability: the combined LS (tied or night-normalised), the period estimates (``night_ids`` lists
+the nights used), and the long-period tied series (:meth:`_ObjTask.var_nights`). It never changes
+the object's ``is_var`` or the other nights.
+
 Every periodogram's frequency grid is uniform (``f_k = fmin + k*df``,
 cycles/day); a grid that would exceed ``max_periodogram_points`` has its
 ``df`` increased to fit instead, and ``periodogram.coarsened`` records it.
@@ -183,8 +190,15 @@ class _ObjTask:
     transits: list[_TransitDet] = field(default_factory=list)
     #: this object's nights the best tie run ties loosely (no BLS, no transit matching)
     loose_night_ids: frozenset[int] = frozenset()
+    #: this object's nights a person VAR-rejected: kept in ``nights`` (transits, per-night LS) but
+    #: left out of the variability fits (:meth:`var_nights`)
+    var_rejected_night_ids: frozenset[int] = frozenset()
     #: search settings (the edge clip of the transit shape fit)
     search: SearchSettings = field(default_factory=SearchSettings)
+
+    def var_nights(self) -> list[_NightData]:
+        """The nights that enter the variability fits: every night but the VAR-rejected ones."""
+        return [nd for nd in self.nights if nd.night_id not in self.var_rejected_night_ids]
 
 
 @dataclass(slots=True)
@@ -247,7 +261,7 @@ def _fetch_chunk_data(
     search: SearchSettings | None = None,
     exclude_det_ids: Collection[int] = (),
 ) -> dict[int, _ObjTask]:
-    """Bulk-fetch every input :func:`_compute_object` needs for ``obj_ids`` in five queries.
+    """Bulk-fetch every input :func:`_compute_object` needs for ``obj_ids`` in six queries.
 
     The transit detections in ``exclude_det_ids`` (vetted events a ``keep_vetted`` analysis must
     not refit) are left out of the tasks' ``transits``.
@@ -316,6 +330,15 @@ def _fetch_chunk_data(
         )
         tie_rows = cur.fetchall()
 
+        cur.execute(
+            """
+            SELECT obj_id, night_id FROM relphot.user_night_review
+            WHERE obj_id = ANY(%(obj_ids)s) AND var_verdict = 'REJECTED'
+            """,
+            {"obj_ids": obj_ids},
+        )
+        rejected_rows = cur.fetchall()
+
     nights_by_obj: dict[int, list[_NightData]] = {}
     for obj_id, night_id, night_date, bjd, flux, flux_err, telescope in lc_rows:
         nights_by_obj.setdefault(obj_id, []).append(
@@ -357,10 +380,15 @@ def _fetch_chunk_data(
         runs[mn_run_id] = (nights_set, loaded_at)
         tie_by_obj.setdefault(obj_id, {}).setdefault(mn_run_id, {})[night_id] = (mag, mag_err)
 
+    var_rejected_by_obj: dict[int, set[int]] = {}
+    for obj_id, night_id in rejected_rows:
+        var_rejected_by_obj.setdefault(obj_id, set()).add(night_id)
+
     tasks: dict[int, _ObjTask] = {}
     for obj_id, is_exop, is_var, has_transit_like, lit_period, lit_err, lit_cat in meta_rows:
         nights = sorted(nights_by_obj.get(obj_id, []), key=lambda nd: nd.night_date)
         obj_night_ids = {nd.night_id for nd in nights}
+        var_rejected = frozenset(var_rejected_by_obj.get(obj_id, set()) & obj_night_ids)
 
         tie_map: dict[int, tuple[float, float]] | None = None
         night_ties: dict[int, tuple[float, float]] = {}
@@ -374,8 +402,9 @@ def _fetch_chunk_data(
                 nid: entry for nid, entry in tie_by_obj[obj_id][best_run_id].items()
                 if entry[0] is not None
             }
-            # a loose night need not be tied for the run to count as tying the object
-            if (obj_night_ids - loose_ids) <= covered:
+            # a loose night need not be tied for the run to count as tying the object; nor need
+            # a VAR-rejected night (it is left out of the variability fits)
+            if (obj_night_ids - loose_ids - var_rejected) <= covered:
                 tie_map = tie_by_obj[obj_id][best_run_id]
 
         tasks[obj_id] = _ObjTask(
@@ -392,6 +421,7 @@ def _fetch_chunk_data(
             night_ties=night_ties,
             transits=transits_by_obj.get(obj_id, []),
             loose_night_ids=loose_ids,
+            var_rejected_night_ids=var_rejected,
             search=search if search is not None else SearchSettings(),
         )
     return tasks
@@ -501,7 +531,8 @@ def _concat_night_normalised_flux(
 def _tied_series(
     task: _ObjTask, tie: dict[int, tuple[float, float]]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, float, np.ndarray] | None:
-    """Tie-calibrated magnitudes of every night ``tie`` (night_id -> (mag, mag_err)) covers.
+    """Tie-calibrated magnitudes of every night ``tie`` (night_id -> (mag, mag_err)) covers, except a
+    night a person VAR-rejected (:meth:`_ObjTask.var_nights`).
 
     Each night's flux is normalised to its own median and placed on the night's tied
     magnitude, so the night-to-night differences the tie measured are kept; the error of an
@@ -513,7 +544,7 @@ def _tied_series(
     ys: list[np.ndarray] = []
     dys: list[np.ndarray] = []
     ns: list[np.ndarray] = []
-    for nd in task.nights:
+    for nd in task.var_nights():
         tie_entry = tie.get(nd.night_id)
         if tie_entry is None or tie_entry[0] is None:
             continue
@@ -563,7 +594,7 @@ def _combined_series(
         if tied is not None:
             return tied
 
-    fallback = _concat_night_normalised_flux(task)
+    fallback = _concat_night_normalised_flux(task, task.var_rejected_night_ids)
     if fallback is None:
         return None
     t_all, y_all, dy_all, span, n_all = fallback
@@ -580,7 +611,7 @@ def _estimate_series(
     period longer than a night lives in. Otherwise the per-night-normalised flux of every
     night (:func:`_combined_series`), which cannot carry such a period.
     """
-    covered = [nd for nd in task.nights if nd.night_id in task.night_ties]
+    covered = [nd for nd in task.var_nights() if nd.night_id in task.night_ties]
     if len(covered) >= 2:
         tied = _tied_series(task, task.night_ties)
         if tied is not None:
@@ -1407,7 +1438,8 @@ def _period_estimate(task: _ObjTask, guess: float | None = None) -> dict | None:
     """Combined-LS period of a variable, refined, and verified against its literature period.
 
     Runs for a variable (``is_var``) or an object with a literature variable
-    period, on every night the object has (one night is stored too). The period is
+    period, on every night the object has but those a person VAR-rejected (one night is stored
+    too; the row's ``night_ids`` are the nights used). The period is
     the global LS peak; with a literature period it is instead the highest peak among
     the windows ``lit_period * h * (1 +/- lit_period_window_frac)`` for h in (0.5, 1, 2).
     ``delta = period / h - lit_period``. An object with a literature period gets a row
@@ -1472,7 +1504,7 @@ def _period_estimate(task: _ObjTask, guess: float | None = None) -> dict | None:
     if series is None or grid is None or not np.any(np.isfinite(grid[2])):
         if lit is None and not guided:
             return None
-        usable = [nd for nd in task.nights if _good_night_flux(nd) is not None]
+        usable = [nd for nd in task.var_nights() if _good_night_flux(nd) is not None]
         if not usable:
             return None
         times = np.concatenate([nd.bjd[np.isfinite(nd.bjd)] for nd in usable])
@@ -1598,7 +1630,7 @@ def _compute_object(task: _ObjTask) -> _ObjResult:
             rows.append(row)
 
     if len(task.nights) >= 2:
-        combined = _combined_series(task)
+        combined = _combined_series(task) if len(task.var_nights()) >= 2 else None
         if combined is not None:
             t_c, y_c, dy_c, input_label, span_c, _night_c = combined
             row = _run_ls(t_c, y_c, dy_c, span_c, s, scope="combined", input_label=input_label)

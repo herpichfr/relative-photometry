@@ -55,13 +55,15 @@ a transit period, so a repeat would confirm it). Its period is, in this priority
 2. for a star a person confirmed as a variable (``var_verdict = 'CONFIRMED'`` on some night), the
    object's period when its ``period_source`` is ``'manual'`` (a person entered it);
 3. for such a star, the object's best ``method = 'LS'`` ``period_estimate`` (largest
-   ``n_nights``, then latest; not a ``long_period_needs_tie`` one) when its fap is at most
+   ``n_nights``, then latest; not a ``long_period_needs_tie`` one, and none fitted on a night a
+   person VAR-rejected for the object) when its fap is at most
    ``ls_fap_threshold``, with its ``period_err`` (the choice of
    :func:`relphot.objperiod.refresh_period`).
 
 A star with none of these is not judged. The event's night is predicted from the object's other
-nights folded at that period (``auto_var_phase_*``), or other search events of the object repeat at
-multiples of it (``auto_var_repeat_p_max``); either fires the rule. A period of the last two kinds
+nights (but those a person VAR-rejected: their photometry is not reliable) folded at that period
+(``auto_var_phase_*``), or other search events of the object repeat at multiples of it
+(``auto_var_repeat_p_max``); either fires the rule. A period of the last two kinds
 (measured, its harmonic unchecked) is also tried at twice its value in the phase test, since the
 period of an eclipsing binary is often half the orbital one (:mod:`relphot.dip_variability`); a
 catalogue period is not. The reason names where the period comes from. The thresholds and the
@@ -312,6 +314,11 @@ _CONFIRMED_PERIOD_SQL = """
         SELECT p.period, p.period_err, p.n_nights, p.fap FROM relphot.period_estimate p
         WHERE p.obj_id = o.obj_id AND p.method = 'LS' AND p.period IS NOT NULL
               AND p.verify_status IS DISTINCT FROM 'long_period_needs_tie'
+              AND NOT EXISTS (
+                  SELECT 1 FROM relphot.user_night_review r
+                  WHERE r.obj_id = p.obj_id AND r.var_verdict = 'REJECTED'
+                        AND r.night_id = ANY(p.night_ids)
+              )
         ORDER BY p.n_nights DESC, p.computed_at DESC LIMIT 1
     ) pe ON true
     WHERE o.obj_id = ANY(%s)
@@ -323,6 +330,12 @@ _CONFIRMED_PERIOD_SQL = """
 _LC_SQL = """
     SELECT obj_id, night_id, bjd_tdb, flux, flux_err FROM relphot.lightcurve
     WHERE obj_id = ANY(%s) ORDER BY obj_id, night_id
+"""
+
+#: the nights a person VAR-rejected for the objects: their light curves are left out of the fold
+_VAR_REJECTED_SQL = """
+    SELECT obj_id, night_id FROM relphot.user_night_review
+    WHERE obj_id = ANY(%s) AND var_verdict = 'REJECTED'
 """
 
 #: every search event of the objects, on any night (whatever its status or supersede link)
@@ -446,7 +459,8 @@ def variability_reasons(
     :func:`_variability_period`, else that of a person-confirmed variable,
     :func:`_confirmed_variability_period`; never a planet host's) and a light curve on the night,
     with :func:`relphot.dip_variability.variability_verdict`: the other nights are the object's
-    other light curves, the other events its search events on other nights. One query each for the
+    other light curves (not those of a night a person VAR-rejected), the other events its search
+    events on other nights. One query each for the
     catalogue rows, confirmed-variable periods, light curves and events of all the night's
     eligible objects.
     """
@@ -488,6 +502,10 @@ def variability_reasons(
     lcs: dict[int, dict[int, tuple]] = {}
     for obj_id, lc_night, bjd, flux, flux_err in cur.fetchall():
         lcs.setdefault(obj_id, {})[lc_night] = (bjd, flux, flux_err)
+    cur.execute(_VAR_REJECTED_SQL, (obj_ids,))
+    var_rejected: dict[int, set[int]] = {}
+    for obj_id, rejected_night in cur.fetchall():
+        var_rejected.setdefault(obj_id, set()).add(rejected_night)
     cur.execute(_OTHER_EVENTS_SQL, (obj_ids,))
     object_events: dict[int, list[tuple]] = {}
     for det_id, obj_id, ev_night, tc, duration in cur.fetchall():
@@ -502,7 +520,10 @@ def variability_reasons(
         others = [ev for ev in object_events.get(obj_id, []) if ev[1] != night_id]
         verdict = variability_verdict(
             night_lcs[night_id],
-            [lc for other_night, lc in sorted(night_lcs.items()) if other_night != night_id],
+            [
+                lc for other_night, lc in sorted(night_lcs.items())
+                if other_night != night_id and other_night not in var_rejected.get(obj_id, ())
+            ],
             tc, duration, [ev[2] for ev in others], [ev[3] for ev in others],
             period, period_err, s, try_double,
         )
