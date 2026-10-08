@@ -16,6 +16,11 @@ verdict. Like :mod:`relphot.objflags` this module imports only the standard libr
 
 A row whose ``period_source`` is ``'manual'`` is left exactly as it is, ``period_err`` and
 ``period_n_nights`` included (an adopted estimate keeps its error).
+
+A night a person VAR-rejected is no evidence of the object's period: the best ``period_estimate``
+is never one fitted on such a night (its ``night_ids`` hold it; the estimate is stale until
+``relphot db analyze`` fits the other nights), and a rejected ``variable`` event's period does not
+enter the median of the per-night periods.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ var_period_med AS (
     SELECT d.obj_id, percentile_cont(0.5) WITHIN GROUP (ORDER BY d.period) AS median_period
     FROM relphot.detection d JOIN target t ON t.obj_id = d.obj_id
     WHERE d.kind = 'variable' AND d.period IS NOT NULL
+        AND COALESCE(d.status, 'UNCONFIRMED') <> 'REJECTED'
     GROUP BY d.obj_id
 ),
 planet_cm AS (
@@ -56,6 +62,11 @@ best_pe AS (
     FROM relphot.period_estimate pe JOIN target t ON t.obj_id = pe.obj_id
     WHERE pe.method = 'LS' AND pe.period IS NOT NULL
         AND pe.verify_status IS DISTINCT FROM 'long_period_needs_tie'
+        AND NOT EXISTS (
+            SELECT 1 FROM relphot.user_night_review r
+            WHERE r.obj_id = pe.obj_id AND r.var_verdict = 'REJECTED'
+                AND r.night_id = ANY(pe.night_ids)
+        )
     ORDER BY pe.obj_id, pe.n_nights DESC, pe.computed_at DESC
 ),
 bls_combined AS (

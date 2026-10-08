@@ -10,8 +10,9 @@ worker, which runs on the host with the owner role like the loader, carries it o
   guess in ``guess`` (tie-calibrated magnitudes, and no per-night offsets, for a period beyond
   ``db.long_period_days``; see :func:`relphot.db.analyze._period_estimate`). It is verified
   against the literature period as usual and never changes the object's PERIOD: the web offers
-  an "Adopt as period" button. ``night_id`` set: only that night is used (no tie); NULL: all
-  of the object's nights.
+  an "Adopt as period" button. ``night_id`` set: only that night is used (no tie), even one a
+  person VAR-rejected (they asked for it); NULL: all of the object's nights but the VAR-rejected
+  ones (none left: the request fails).
 - ``kind = 'transit'``: the trapezoid fit of :func:`relphot.db.analyze._fit_transit_shape` (same
   window ``tc +/- max(1.5 w, w + 1 h)``, bounds and duration lower-limit rules) started at
   ``tc_guess`` / ``width_guess_h``. The result is a new ``transit_shape`` linked to a NEW
@@ -106,14 +107,20 @@ def _restrict_to_night(task: _ObjTask, night_id: int) -> _ObjTask:
     if not nights:
         msg = f"night {night_id} has no stored light curve for this object"
         raise ReprocessError(msg)
-    # one night: no multi-night tie applies (input 'night', per-night-normalised flux)
-    return replace(task, nights=nights, tie=None, night_ties={})
+    # one night: no multi-night tie applies (input 'night', per-night-normalised flux); a person
+    # asking for this very night overrides its VAR rejection
+    return replace(
+        task, nights=nights, tie=None, night_ties={}, var_rejected_night_ids=frozenset()
+    )
 
 
 def _process_variable(conn: psycopg.Connection, req: dict, settings: Settings) -> dict:
     task = _load_task(conn, req, settings)
     if req["night_id"] is not None:
         task = _restrict_to_night(task, req["night_id"])
+    elif not task.var_nights():
+        msg = "every night of the object is VAR-rejected: no light curve for a period search"
+        raise ReprocessError(msg)
     est = _period_estimate(task, guess=req["period_guess"])
     if est is None:
         msg = "no usable data for a period search"

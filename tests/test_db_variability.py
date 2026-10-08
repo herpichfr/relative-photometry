@@ -616,3 +616,41 @@ def test_analyze_fits_a_confirmed_variable_once_and_then_judges_its_nights(test_
     assert "the fitted LS period P=" in _detection(test_conn, det_id)[2]
 
     assert analyze(test_conn, settings=Settings(), workers=1).n_objects == 0  # once
+
+
+# --------------------------------------------------------------------------
+# a night a person VAR-rejected
+# --------------------------------------------------------------------------
+
+
+def test_an_estimate_fitted_on_a_var_rejected_night_is_not_the_confirmed_period(test_conn) -> None:
+    nights = _nights(test_conn)
+    obj, det = _binary(test_conn, nights, "stale estimate", period=None)
+    _confirm_var(test_conn, obj, nights[1])
+    _confirm_var(test_conn, obj, nights[2], "REJECTED")
+    # the only estimate (the widest, a wrong period) was fitted on the rejected night
+    _estimate(test_conn, obj, WRONG, n_nights=5, night_ids=list(nights))
+    assert _judged(test_conn, nights, det) == (None, None)
+    # the estimate on the other nights is the star's period
+    _estimate(test_conn, obj, PERIOD, n_nights=4,
+              night_ids=[n for n in nights if n != nights[2]])
+    auto, reason = _judged(test_conn, nights, det)
+    assert auto == "REJECTED" and "the fitted LS period P=0.6000 d (4 nights)" in reason
+
+
+def test_the_fold_of_the_other_nights_leaves_out_var_rejected_ones(test_conn) -> None:
+    nights = _nights(test_conn)
+    obj, _det = _binary(test_conn, nights, "fold")  # a right catalogue period
+    with test_conn.cursor() as cur:
+        (reason,) = variability_reasons(cur, nights[0]).values()
+    assert "predicts this dip from 4 other nights folded" in reason
+
+    _confirm_var(test_conn, obj, nights[1], "REJECTED")
+    with test_conn.cursor() as cur:
+        (reason,) = variability_reasons(cur, nights[0]).values()
+    assert "predicts this dip from 3 other nights folded" in reason
+
+    for night in nights[2:]:
+        _confirm_var(test_conn, obj, night, "REJECTED")
+    with test_conn.cursor() as cur:  # no other night left to fold
+        assert variability_reasons(cur, nights[0]) == {}

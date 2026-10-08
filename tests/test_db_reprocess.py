@@ -662,3 +662,60 @@ def test_nothing_is_queued_by_analyze_or_refresh(test_conn) -> None:
         count_after = cur.fetchone()[0]
 
     assert count_after == count_before
+
+
+# --------------------------------------------------------------------------
+# a night a person VAR-rejected
+# --------------------------------------------------------------------------
+
+
+def _star_nights(conn, obj_id: int) -> list[int]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT night_id FROM relphot.star_night WHERE obj_id = %s ORDER BY night_id", (obj_id,)
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def _reject_var(conn, obj_id: int, night_id: int) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.user_night_review (obj_id, night_id, var_verdict) "
+            "VALUES (%s, %s, 'REJECTED')",
+            (obj_id, night_id),
+        )
+    conn.commit()
+
+
+def test_a_guided_search_leaves_var_rejected_nights_out_unless_one_night_is_asked_for(
+    test_conn,
+) -> None:
+    obj_id = _insert_slow_variable(test_conn, "rejected")
+    night_a, night_b, night_c = _star_nights(test_conn, obj_id)
+    _reject_var(test_conn, obj_id, night_b)
+    all_nights = _queue(test_conn, obj_id, "variable", period_guess=2.4)
+    one_night = _queue(test_conn, obj_id, "variable", period_guess=2.4, night_id=night_b)
+
+    report = reprocess(test_conn, settings=_SETTINGS)
+    assert (report.n_done, report.n_failed) == (2, 0)
+
+    assert _request(test_conn, all_nights)["result"]["n_nights"] == 2
+    assert _request(test_conn, one_night)["result"]["n_nights"] == 1
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT night_ids FROM relphot.period_estimate WHERE obj_id = %s ORDER BY n_nights",
+            (obj_id,),
+        )
+        assert [sorted(row[0]) for row in cur.fetchall()] == [[night_b], [night_a, night_c]]
+
+
+def test_a_guided_search_with_every_night_var_rejected_fails_with_a_reason(test_conn) -> None:
+    obj_id = _insert_slow_variable(test_conn, "all_rejected")
+    for night in _star_nights(test_conn, obj_id):
+        _reject_var(test_conn, obj_id, night)
+    req_id = _queue(test_conn, obj_id, "variable", period_guess=2.4)
+
+    report = reprocess(test_conn, settings=_SETTINGS)
+    assert (report.n_done, report.n_failed) == (0, 1)
+    req = _request(test_conn, req_id)
+    assert req["status"] == "failed" and "VAR-rejected" in req["error"]

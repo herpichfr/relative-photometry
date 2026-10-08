@@ -208,6 +208,8 @@ _SEARCH_JOINS = (
     " LEFT JOIN LATERAL (SELECT pe.delta, pe.delta_err, pe.verify_status, pe.verify_note "
     "FROM relphot.period_estimate pe "
     "WHERE pe.obj_id = o.obj_id AND pe.lit_period IS NOT NULL AND pe.method = 'LS' "
+    "AND NOT EXISTS (SELECT 1 FROM relphot.user_night_review r WHERE r.obj_id = pe.obj_id "
+    "AND r.var_verdict = 'REJECTED' AND r.night_id = ANY(pe.night_ids)) "
     "ORDER BY pe.last_night DESC NULLS LAST, pe.n_nights DESC, pe.computed_at DESC "
     "LIMIT 1) pv ON true"
 )
@@ -1019,7 +1021,9 @@ def _combined_lc(cur, obj_id: int) -> dict:
     night's tie error. ``app_mag`` is each point's night's apparent mean magnitude (``None`` if
     unknown); tied, ``zp`` (``zp_source``) is the zero point that turns the tied magnitudes
     into apparent ones (the anchor night's: the tie puts every night on its scale), untied
-    ``zp_source`` sums up the nights' zero points. Raises a 404 for an unknown object.
+    ``zp_source`` sums up the nights' zero points. ``var_rejected`` flags, per point, a night a
+    person VAR-rejected (its photometry is not reliable for variability): it stays in the series,
+    but the fits leave it out. Raises a 404 for an unknown object.
     """
     cur.execute("SELECT 1 FROM relphot.object WHERE obj_id = %s", (obj_id,))
     if cur.fetchone() is None:
@@ -1052,6 +1056,13 @@ def _combined_lc(cur, obj_id: int) -> dict:
         )
         tie_rows = [(r[0], None, None) for r in cur.fetchall()]
 
+    cur.execute(
+        "SELECT night_id FROM relphot.user_night_review "
+        "WHERE obj_id = %s AND var_verdict = 'REJECTED'",
+        (obj_id,),
+    )
+    var_rejected_nights = {r[0] for r in cur.fetchall()}
+
     zp = zp_source = None
     if mode == "tied-mag":
         cur.execute(
@@ -1067,6 +1078,7 @@ def _combined_lc(cur, obj_id: int) -> dict:
     out: dict = {
         "mode": mode, "bjd_tdb": [], "value": [], "value_err": [], "tie_err": [],
         "night_id": [], "night_label": [], "file_name": [], "app_mag": [],
+        "var_rejected": [],
         "zp": zp, "zp_source": zp_source,
     }
     for night_id, tie_mag, tie_mag_err in tie_rows:
@@ -1118,6 +1130,7 @@ def _combined_lc(cur, obj_id: int) -> dict:
         out["night_label"].extend([night_label] * n)
         out["file_name"].extend(fname_map.get(i) for i in frame_index)
         out["app_mag"].extend([None if night_app_mag is None else round(night_app_mag, 4)] * n)
+        out["var_rejected"].extend([night_id in var_rejected_nights] * n)
     if mode != "tied-mag" and sources:
         out["zp_source"] = sources.pop() if len(sources) == 1 else "mixed"
     return out
@@ -1928,7 +1941,8 @@ def object_phase(obj_id: int, period: float | None = Query(default=None, gt=0)):
     candidates. With ``period`` (default: the first candidate) the payload carries the
     2-harmonic Fourier ``model`` at that period (per-night offsets only when untied or when the
     period is not longer than a night: a longer one lives in the night-to-night changes) and the
-    phase coverage of the points.
+    phase coverage of the points. Points of a night a person VAR-rejected (``var_rejected``) stay
+    on the diagram but are left out of the model and of the phase coverage.
     """
     with get_ro_conn() as conn, conn.cursor() as cur:
         data = _combined_lc(cur, obj_id)
@@ -1941,7 +1955,12 @@ def object_phase(obj_id: int, period: float | None = Query(default=None, gt=0)):
         cur.execute(
             "SELECT est_id, method, period, period_err, n_nights, computed_at, verify_status, "
             "phase_coverage, n_cycles, alias_periods, alias_powers, guess "
-            "FROM relphot.period_estimate WHERE obj_id = %s AND period IS NOT NULL "
+            "FROM relphot.period_estimate pe WHERE pe.obj_id = %s AND pe.period IS NOT NULL "
+            # an LS estimate fitted on a night a person VAR-rejected is stale (a guided one is
+            # the person's own request)
+            "AND (pe.method <> 'LS' OR NOT EXISTS (SELECT 1 FROM relphot.user_night_review r "
+            "WHERE r.obj_id = pe.obj_id AND r.var_verdict = 'REJECTED' "
+            "AND r.night_id = ANY(pe.night_ids))) "
             "ORDER BY last_night DESC NULLS LAST, n_nights DESC, computed_at DESC",
             (obj_id,),
         )
@@ -1995,11 +2014,12 @@ def object_phase(obj_id: int, period: float | None = Query(default=None, gt=0)):
         value_err = np.hypot(value_err, tie_err)
     model = None
     coverage = n_cycles = None
-    if chosen is not None and t.size:
-        coverage, n_cycles = phase_coverage(t, chosen, _PHASE_BINS)
+    fit = ~np.asarray(data["var_rejected"], dtype=bool)  # the points the fits may use
+    if chosen is not None and t[fit].size:
+        coverage, n_cycles = phase_coverage(t[fit], chosen, _PHASE_BINS)
         model = fourier_model(
-            t, np.asarray(data["value"], dtype=float), value_err,
-            np.asarray(data["night_id"]), chosen,
+            t[fit], np.asarray(data["value"], dtype=float)[fit], value_err[fit],
+            np.asarray(data["night_id"])[fit], chosen,
             per_night_offsets=(not tied) or chosen <= _LONG_PERIOD_DAYS,
             brighter_is_lower=tied,
         )
@@ -2009,7 +2029,7 @@ def object_phase(obj_id: int, period: float | None = Query(default=None, gt=0)):
         "zp": data["zp"], "zp_source": data["zp_source"], "app_mag": data["app_mag"],
         "bjd_tdb": data["bjd_tdb"], "value": data["value"], "value_err": value_err.tolist(),
         "night_id": data["night_id"], "night_label": data["night_label"],
-        "file_name": data["file_name"],
+        "file_name": data["file_name"], "var_rejected": data["var_rejected"],
         "t_first": float(t.min()) if t.size else None,
         "baseline_days": float(t.max() - t.min()) if t.size else None,
         "period_candidates": candidates, "aliases": aliases,
@@ -2172,18 +2192,28 @@ def patch_object(obj_id: int, body: ObjectPatchBody):
                             "SELECT night_id FROM relphot.star_night WHERE obj_id = %s", (obj_id,)
                         )
                         new = "CONFIRMED" if flags[key] else "REJECTED"
-                        changes[key] = [(n, previous.get(n), new) for (n,) in cur.fetchall()]
+                        # CONFIRMED on every night but those a person VAR-rejected: the
+                        # photometry of that night stays unreliable, whatever the star is
+                        keep_rejected = key == "var" and new == "CONFIRMED"
+                        changes[key] = [
+                            (n, previous.get(n), new) for (n,) in cur.fetchall()
+                            if not (keep_rejected and previous.get(n) == "REJECTED")
+                        ]
                     else:
                         changes[key] = [(n, v, None) for n, v in previous.items()]
             for key in ("exop", "var"):
                 if key in flags:
                     verdict = "CONFIRMED" if flags[key] else "REJECTED"
+                    keep_rejected = (  # a VAR-rejected night stays rejected
+                        " WHERE relphot.user_night_review.var_verdict IS DISTINCT FROM 'REJECTED'"
+                        if key == "var" and verdict == "CONFIRMED" else ""
+                    )
                     cur.execute(
                         f"INSERT INTO relphot.user_night_review (obj_id, night_id, {key}_verdict) "
                         "SELECT %(obj_id)s, sn.night_id, %(verdict)s FROM relphot.star_night sn "
                         "WHERE sn.obj_id = %(obj_id)s "
                         "ON CONFLICT (obj_id, night_id) DO UPDATE SET "
-                        f"{key}_verdict = %(verdict)s, updated_at = now()",
+                        f"{key}_verdict = %(verdict)s, updated_at = now()" + keep_rejected,
                         {"obj_id": obj_id, "verdict": verdict},
                     )
                 elif sources.get(key) == "auto":
