@@ -480,6 +480,12 @@ literature period.
 `relphot db analyze --keep-vetted` and `relphot db reload-search` leave vetted events alone (`relphot.db.vetted`:
 CONFIRMED/REJECTED status or notes, a RERUN event, a supersede link, any event of an object with a
 `user_night_review` row for the night): no refit, no automatic verdict, no replacement, no orphan.
+`relphot db reload-search` swaps a night's unvetted `variable` detections too (same definition of vetted): the unvetted
+`origin = 'search'` ones are deleted and one is inserted, built as `load-night` builds it, for every
+`variability_candidate` star of the night's `*_search_metrics.parquet` that has a `star_night` row, except for an object
+with a vetted variable detection of that night or a `user_night_review` row for it; the flags of the objects concerned
+are refreshed in the same transaction (an object whose only automatic variable detection is gone loses its automatic
+`is_var`; a person's per-night VAR verdict or CONFIRMED detection keeps it).
 
 ## Repeated transit events (schema v12)
 

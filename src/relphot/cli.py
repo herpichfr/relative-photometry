@@ -1654,6 +1654,10 @@ def _run_db_reload_search(args: argparse.Namespace) -> int:
                 f"vetted_kept={report.n_vetted_kept} "
                 f"new_skipped_vetted={report.n_skipped_vetted} "
                 f"new_skipped_no_star={report.n_skipped_no_star} "
+                f"var_unvetted_replaced={report.n_var_deleted} var_new={report.n_var_inserted} "
+                f"var_vetted_kept={report.n_var_vetted_kept} "
+                f"var_new_skipped_vetted={report.n_var_skipped_vetted} "
+                f"var_new_skipped_no_star={report.n_var_skipped_no_star} "
                 f"elapsed={report.elapsed_s:.1f}s"
             )
     finally:
@@ -2243,8 +2247,9 @@ def build_parser() -> argparse.ArgumentParser:
     db_reload_search = db_subparsers.add_parser(
         "reload-search",
         help=(
-            "replace only the unvetted search transit events of loaded nights by those of their "
-            "current *_search_metrics.parquet (vetted events, light curves, ties untouched)"
+            "replace only the unvetted search transit events and variable detections of loaded "
+            "nights by those of their current *_search_metrics.parquet (vetted events, light "
+            "curves, ties untouched)"
         ),
     )
     db_reload_search.add_argument(

@@ -1,6 +1,6 @@
-"""Which transit events a person has already vetted (and that automatic re-runs must not touch).
+"""Which per-night events a person has already vetted (and that automatic re-runs must not touch).
 
-An event is *vetted* when any of these holds:
+An event (a transit event, or a ``variable`` detection) is *vetted* when any of these holds:
 
 - its ``status`` is ``CONFIRMED`` or ``REJECTED`` (a person's verdict), or it has ``notes``;
 - it is a person's own event (``origin = 'user'``, a RERUN);
@@ -9,7 +9,8 @@ An event is *vetted* when any of these holds:
   events.
 
 ``UNCONFIRMED`` / NULL status with no notes, no review and no link is *unvetted*. Used by
-:func:`relphot.db.reload_search.reload_search_detections` (replaces only unvetted search events),
+:func:`relphot.db.reload_search.reload_search_detections` (replaces only unvetted search transit
+events and variable detections),
 ``relphot db analyze --keep-vetted`` (does not refit, re-match or re-judge a vetted event).
 """
 
@@ -21,7 +22,7 @@ import psycopg
 
 __all__ = ["VETTED_CONDITION", "vetted_det_ids"]
 
-#: SQL condition on ``relphot.detection d``: the transit event is vetted (module docstring).
+#: SQL condition on ``relphot.detection d``: the event is vetted (module docstring).
 VETTED_CONDITION = """(
     d.status IN ('CONFIRMED', 'REJECTED') OR d.notes IS NOT NULL OR d.origin = 'user'
     OR d.superseded_by IS NOT NULL
@@ -36,15 +37,17 @@ def vetted_det_ids(
     *,
     night_ids: Sequence[int] | None = None,
     obj_ids: Sequence[int] | None = None,
+    kind: str = "transit",
 ) -> set[int]:
-    """``det_id`` of the vetted per-night transit events of ``night_ids`` and/or ``obj_ids``.
+    """``det_id`` of the vetted per-night events of ``kind`` of ``night_ids`` and/or ``obj_ids``.
 
-    Both filters given: the events satisfying both. Neither: every night's.
+    ``kind`` is ``'transit'`` (the default) or ``'variable'``. Both filters given: the events
+    satisfying both. Neither: every night's.
     """
     cur.execute(
         f"""
         SELECT d.det_id FROM relphot.detection d
-        WHERE d.kind = 'transit' AND d.night_id IS NOT NULL
+        WHERE d.kind = %(kind)s AND d.night_id IS NOT NULL
           AND (%(night_ids)s::int[] IS NULL OR d.night_id = ANY(%(night_ids)s::int[]))
           AND (%(obj_ids)s::bigint[] IS NULL OR d.obj_id = ANY(%(obj_ids)s::bigint[]))
           AND {VETTED_CONDITION}
@@ -52,6 +55,7 @@ def vetted_det_ids(
         {
             "night_ids": None if night_ids is None else [int(n) for n in night_ids],
             "obj_ids": None if obj_ids is None else [int(o) for o in obj_ids],
+            "kind": kind,
         },
     )
     return {row[0] for row in cur.fetchall()}

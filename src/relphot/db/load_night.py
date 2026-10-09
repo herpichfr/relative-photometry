@@ -513,6 +513,20 @@ _VARIABLE_EXTRA_COLS = [
 ]
 
 
+def _variable_detection_row(row: object, row_d: dict, obj_id: int, night_id: int) -> tuple:
+    """The ``relphot.detection`` COPY tuple of one variability candidate of the search metrics."""
+    return (
+        obj_id, night_id, "variable",
+        None, None, None, None, None, None,
+        _real_safe(row.variability_amplitude),
+        _real_safe(row.variability_excess),
+        _nan_to_none(row.variability_ls_period_days),
+        _real_safe(row.variability_ls_fap),
+        Jsonb(_row_extra(row_d, _VARIABLE_EXTRA_COLS)),
+        False,
+    )
+
+
 def load_night(
     conn: psycopg.Connection,
     night_dir: Path | str,
@@ -950,16 +964,7 @@ def load_night(
                         n_transit_detections += 1
                     if row.variability_candidate:
                         detection_rows.append(
-                            (
-                                obj_id, night_id, "variable",
-                                None, None, None, None, None, None,
-                                _real_safe(row.variability_amplitude),
-                                _real_safe(row.variability_excess),
-                                _nan_to_none(row.variability_ls_period_days),
-                                _real_safe(row.variability_ls_fap),
-                                Jsonb(_row_extra(row_d, _VARIABLE_EXTRA_COLS)),
-                                False,
-                            )
+                            _variable_detection_row(row, row_d, obj_id, night_id)
                         )
                         n_variable_detections += 1
 
