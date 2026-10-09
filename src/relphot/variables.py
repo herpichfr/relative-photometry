@@ -22,11 +22,17 @@ periodicity, noise excess) on CBV-regressed light curves. Unlike
 star's own light curve) -- variability characterisation has no
 transit-safety constraint to protect. A frame flagged by
 :func:`relphot.cotrend.detect_systematic_frames` is excluded before scoring,
-so a shared instrumental glitch is never credited as genuine variability.
+so a shared instrumental glitch is never credited as genuine variability. A candidate
+whose light curve tracks the local PSF width of its core tile (:func:`tile_seeing`, per tile
+and per frame, from the frame's PSFEx model; the per-frame :func:`frame_seeing` is the
+fallback) is refit with its best-fit linear seeing term removed and dropped if the residual
+no longer passes, so a point-PSF flux that grows with the PSF width on a blended source is
+not credited either.
 """
 
 from __future__ import annotations
 
+import csv
 import logging
 import re
 import warnings
@@ -35,7 +41,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
+from astropy.io import fits
 from astropy.table import Table, vstack
+from scipy.ndimage import zoom
 from scipy.spatial import cKDTree
 
 from relphot.numeric import (
@@ -65,7 +73,9 @@ __all__ = [
     "fetch_known_variables",
     "fit_star_variability_metrics",
     "flag_known_variables",
+    "frame_seeing",
     "plot_variable_star",
+    "tile_seeing",
 ]
 
 #: Standardised column names every catalogue's table is reduced to before
@@ -80,6 +90,18 @@ _RADEC_CANDIDATES = (
     ("_RAJ2000", "_DEJ2000"),
     ("RAdeg", "DEdeg"),
 )
+
+#: Per-frame file suffixes (longest first) whose removal leaves the frame stem, and the
+#: per-night table of PSF photometry (scripts/psf/finalize.py) that sits next to the frames.
+_FRAME_FILE_SUFFIXES = ("_proc_forced_catalog.csv", "_proc_catalog.csv", "_proc.fits")
+_PSF_FAINT_ZP_CSV = "psf_faint_zp.csv"
+
+#: Where a PSF night keeps the PSFEx model of each frame, relative to the frame's directory:
+#: ``<dir>/psf_work/psfex/<stem>.psf``.
+_PSFEX_SUBDIR = ("psf_work", "psfex")
+#: Half-width (pixels) of the PSF cut-out whose FWHM is measured, and its upsampling factor.
+_PSFEX_FWHM_HALF_BOX = 8
+_PSFEX_FWHM_UPSAMPLE = 4
 
 
 class VariableFetcher(Protocol):
@@ -248,7 +270,12 @@ class StarVariabilityResult:
     only passed the variable-candidate rule because of
     :func:`relphot.cotrend.detect_systematic_frames`-flagged epochs -- with
     those epochs dropped it no longer passes, so it is not credited as
-    variable. ``variable_candidate``/``variable_class`` are the final call.
+    variable. ``seeing_corr`` is the Pearson correlation of a (still) candidate's
+    light curve with the local PSF width of its core tile over the night, per frame
+    (:func:`tile_seeing`; NaN when not computed); ``seeing_excluded``
+    marks a star correlated at ``|r| >= search.seeing_corr_threshold`` whose residual,
+    with the best-fit linear seeing term removed, no longer passes -- it is not
+    credited as variable. ``variable_candidate``/``variable_class`` are the final call.
     """
 
     searched: np.ndarray
@@ -268,6 +295,8 @@ class StarVariabilityResult:
     trend_slope: np.ndarray
     trend_significance: np.ndarray
     systematic_excluded: np.ndarray
+    seeing_corr: np.ndarray
+    seeing_excluded: np.ndarray
     variable_candidate: np.ndarray
     variable_class: list[str]
 
@@ -414,6 +443,182 @@ def fit_star_variability_metrics(
     }
 
 
+def _frame_stem(path: Path) -> str:
+    """The frame stem of a per-frame file name (``TOO-20251221-045540`` for ``..._proc.fits``)."""
+    for suffix in _FRAME_FILE_SUFFIXES:
+        if path.name.endswith(suffix):
+            return path.name[: -len(suffix)]
+    return path.stem
+
+
+def _read_psf_fwhm(csv_path: Path) -> dict[str, float]:
+    """``stem -> psf_fwhm`` of one ``psf_faint_zp.csv``; empty if it is absent or unreadable."""
+    table: dict[str, float] = {}
+    try:
+        with csv_path.open(newline="") as handle:
+            for row in csv.DictReader(handle):
+                try:
+                    table[row["stem"]] = float(row["psf_fwhm"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return {}
+    return table
+
+
+def frame_seeing(night: MatchedNight, photometry: str) -> np.ndarray:
+    """Per-frame seeing (FWHM, pixels), ``(n_frames,)``; NaN where unknown. Never raises.
+
+    ``photometry`` is ``settings.catalog.photometry`` of the ingest. With ``"standard"``
+    photometry the catalogue FWHM (``frame_meta.median_fwhm``, SExtractor) is real seeing. On a
+    forced (PSF) night that column is copied from the forced aperture catalogue and does not
+    track the PSF width (T80S 20251220: r = -0.31 with it), so the width comes from the
+    ``psf_faint_zp.csv`` (columns ``stem,psf_fwhm,...``) that scripts/psf/finalize.py writes
+    next to the frames, looked up by frame stem; a frame whose stem or file is missing is NaN.
+    """
+    meta = night.frame_meta
+    n_frames = len(meta)
+    seeing = np.full(n_frames, np.nan)
+    if photometry == "standard":
+        fwhm = np.array([m.median_fwhm for m in meta], dtype=np.float64)
+        ok = np.isfinite(fwhm) & (fwhm > 0)
+        seeing[ok] = fwhm[ok]
+        logger.info("seeing: catalogue FWHM of %d/%d frames", int(ok.sum()), n_frames)
+        return seeing
+
+    tables: dict[Path, dict[str, float]] = {}
+    for j, m in enumerate(meta):
+        try:
+            frame_path = Path(m.file)
+            directory = frame_path.parent
+            if directory not in tables:
+                tables[directory] = _read_psf_fwhm(directory / _PSF_FAINT_ZP_CSV)
+            value = float(tables[directory].get(_frame_stem(frame_path), np.nan))
+        except (TypeError, ValueError, OSError):
+            continue
+        if np.isfinite(value) and value > 0:
+            seeing[j] = value
+    n_ok = int(np.isfinite(seeing).sum())
+    if n_ok == 0:
+        logger.warning(
+            "seeing: no %s PSF FWHM found next to the frames; seeing guard off", photometry
+        )
+    else:
+        logger.info("seeing: %s PSF FWHM of %d/%d frames", photometry, n_ok, n_frames)
+    return seeing
+
+
+def _psfex_path(frame_path: Path) -> Path:
+    """The PSFEx model of a frame: ``<dir>/psf_work/psfex/<stem>.psf``."""
+    return frame_path.parent.joinpath(*_PSFEX_SUBDIR, f"{_frame_stem(frame_path)}.psf")
+
+
+def _psfex_local_fwhm(path: Path, x1: np.ndarray, y1: np.ndarray) -> np.ndarray | None:
+    """Local PSF FWHM (pixels) of one PSFEx model at FITS-1-based pixel positions ``(x1, y1)``.
+
+    Reads HDU 1 of ``path`` (``PSF_MASK`` of shape ``(nb, ny, nx)``; header ``PSF_SAMP``,
+    ``POLZERO1/2``, ``POLSCAL1/2``, ``POLDEG1``) and evaluates the polynomial PSF at each
+    position (PSFEx monomial order ``1, x, x^2, y, xy, y^2``). The FWHM is that of the central
+    17 x 17 pixels upsampled 4x (cubic, grid-aligned so each new pixel is exactly 1/4 pixel):
+    ``2 sqrt(A / pi)`` with ``A`` the area above half the peak -- the second-moment width is
+    inflated by the wings and is not used. ``None`` when the file is missing or unusable
+    (``PSF_SAMP != 1``, wrong basis count, cut-out too small); NaN for a position that is not
+    finite or whose PSF is not positive.
+    """
+    try:
+        with fits.open(path) as hdul:
+            header = hdul[1].header
+            mask = np.array(hdul[1].data["PSF_MASK"][0], dtype=np.float64)
+            samp = float(header["PSF_SAMP"])
+            zero = (float(header["POLZERO1"]), float(header["POLZERO2"]))
+            scale = (float(header["POLSCAL1"]), float(header["POLSCAL2"]))
+            degree = int(header["POLDEG1"])
+    except Exception:  # any unreadable or malformed file is simply unusable
+        return None
+    if mask.ndim != 3 or abs(samp - 1.0) > 1e-6 or scale[0] == 0 or scale[1] == 0:
+        return None
+    exps = [(dx, dy) for dy in range(degree + 1) for dx in range(degree + 1 - dy)]
+    n_basis, ny, nx = mask.shape
+    half = _PSFEX_FWHM_HALF_BOX
+    cy, cx = ny // 2, nx // 2
+    if len(exps) != n_basis or cy < half or cy + half + 1 > ny or cx < half or cx + half + 1 > nx:
+        return None
+    fwhm = np.full(np.shape(x1), np.nan)
+    pixel_area = 1.0 / _PSFEX_FWHM_UPSAMPLE**2
+    for k, (x, y) in enumerate(zip(np.ravel(x1), np.ravel(y1), strict=True)):
+        if not (np.isfinite(x) and np.isfinite(y)):
+            continue
+        xn = (x - zero[0]) / scale[0]
+        yn = (y - zero[1]) / scale[1]
+        basis = np.array([xn**i * yn**j for (i, j) in exps])
+        image = np.tensordot(basis, mask, axes=(0, 0))
+        total = image.sum()
+        if not np.isfinite(total) or total <= 0:
+            continue
+        core = (image / total)[cy - half : cy + half + 1, cx - half : cx + half + 1]
+        fine = zoom(core, _PSFEX_FWHM_UPSAMPLE, order=3, mode="nearest", grid_mode=True)
+        peak = fine.max()
+        if not np.isfinite(peak) or peak <= 0:
+            continue
+        area = np.count_nonzero(fine >= 0.5 * peak) * pixel_area
+        fwhm.flat[k] = 2.0 * np.sqrt(area / np.pi)
+    return fwhm
+
+
+def tile_seeing(night: MatchedNight, tilemap: TileMap, photometry: str) -> np.ndarray:
+    """Per-tile, per-frame local PSF FWHM (pixels), ``(n_tiles, n_frames)``; NaN where unknown.
+
+    The PSF varies across the detector differently from frame to frame, so one width per frame
+    (:func:`frame_seeing`) tracks a star near an edge poorly. On a forced (PSF) night each
+    frame's PSFEx model (``<frame dir>/psf_work/psfex/<stem>.psf``, read once) is evaluated at
+    the centre of every tile (``tilemap`` bounds, master pixel positions); a frame whose model is
+    missing or unusable -- and a tile whose width is not finite -- falls back to that frame's
+    :func:`frame_seeing` value plus the tile's median (local - frame) offset over the frames
+    with a model, so the series stays on one scale. With ``"standard"`` photometry there is no
+    PSF model and the :func:`frame_seeing` vector (catalogue FWHM) is broadcast to every tile.
+    ``photometry`` is ``settings.catalog.photometry`` of the ingest. Never raises.
+    """
+    n_frames = len(night.frame_meta)
+    n_tiles = int(tilemap.n_tiles)
+    seeing = np.full((n_tiles, n_frames), np.nan)
+    global_fwhm = frame_seeing(night, photometry)
+    if photometry == "standard":
+        seeing[:] = global_fwhm[None, :]
+        return seeing
+
+    try:
+        x_c = 0.5 * (np.asarray(tilemap.xmin, np.float64) + np.asarray(tilemap.xmax, np.float64))
+        y_c = 0.5 * (np.asarray(tilemap.ymin, np.float64) + np.asarray(tilemap.ymax, np.float64))
+    except (AttributeError, TypeError, ValueError):
+        x_c = y_c = np.full(n_tiles, np.nan)
+    if x_c.shape != (n_tiles,) or y_c.shape != (n_tiles,):
+        x_c = y_c = np.full(n_tiles, np.nan)
+
+    n_local = 0
+    local_all = np.full((n_tiles, n_frames), np.nan)
+    for j, m in enumerate(night.frame_meta):
+        try:
+            local = _psfex_local_fwhm(_psfex_path(Path(m.file)), x_c, y_c)
+        except (TypeError, ValueError, OSError):
+            local = None
+        if local is not None:
+            local = np.where(np.isfinite(local) & (local > 0), local, np.nan)
+        if local is not None and np.isfinite(local).any():
+            n_local += 1
+            local_all[:, j] = local
+    # The half-max FWHM of the model sits ~0.5 px below psf_faint_zp.csv's psf_fwhm (T80S
+    # 20251220), so a fallback value is shifted by the tile's median (local - frame) offset over
+    # the frames with a model: a fallback frame must not become a high-leverage outlier.
+    offset = nanmedian_quiet(local_all - global_fwhm[None, :], axis=1)
+    offset = np.where(np.isfinite(offset), offset, 0.0)
+    seeing[:] = np.where(np.isfinite(local_all), local_all, global_fwhm[None, :] + offset[:, None])
+    logger.info(
+        "seeing: PSFEx local FWHM at %d tiles for %d/%d frames, %d fell back to the frame FWHM",
+        n_tiles, n_local, n_frames, n_frames - n_local,
+    )
+    return seeing
+
+
 def compute_star_variability(
     night: MatchedNight,
     tilemap: TileMap,
@@ -426,12 +631,16 @@ def compute_star_variability(
     star_best_aper: np.ndarray,
     systematic_frames: np.ndarray,
     settings: Settings,
+    seeing: np.ndarray | None = None,
 ) -> StarVariabilityResult:
     """Per-star variability search at each star's best aperture.
 
     ``lc``/``lc_err``/``epoch_ok`` are the decorrelated light curves (see
     :class:`~relphot.lightcurve.LightCurveResult`); ``systematic_frames`` is
-    :func:`relphot.cotrend.detect_systematic_frames`'s output.
+    :func:`relphot.cotrend.detect_systematic_frames`'s output. ``seeing`` is the PSF width
+    per frame (NaN where unknown): ``(n_tiles, n_frames)`` of :func:`tile_seeing`, of which a
+    star uses the row of its core tile, or ``(n_frames,)`` of :func:`frame_seeing`, shared by
+    all stars; ``None`` (or ``settings.search.seeing_guard`` off) skips the seeing guard.
     """
     search = settings.search
     n_kept = int(np.count_nonzero(frame_kept))
@@ -569,6 +778,57 @@ def compute_star_variability(
             systematic_excluded[i] = True
             variable_candidate[i] = False
 
+    # A candidate that tracks the PSF width (of its core tile, when ``seeing`` is per tile) is
+    # retested on its residual after the best-fit linear seeing term is removed (same gates as
+    # above); one that no longer passes was only the PSF-width dependence of a point-PSF flux,
+    # not variability.
+    seeing_corr = np.full(n_stars, np.nan)
+    seeing_excluded = np.zeros(n_stars, dtype=bool)
+    if seeing is not None and search.seeing_guard:
+        seeing = np.asarray(seeing, dtype=np.float64)
+        if seeing.shape not in ((night.n_frames,), (tilemap.n_tiles, night.n_frames)):
+            msg = (
+                f"seeing has shape {seeing.shape}, expected ({night.n_frames},) or "
+                f"({tilemap.n_tiles}, {night.n_frames})"
+            )
+            raise ValueError(msg)
+        for i in np.nonzero(variable_candidate)[0]:
+            idx, t_g, y_norm, err_norm = per_star_epochs[i]
+            # the epochs the systematic re-test scored the star on (systematic frames out)
+            keep = ~systematic_frames[idx]
+            if not keep.all() and np.count_nonzero(keep) >= search.min_epochs:
+                idx, t_g, y_norm, err_norm = idx[keep], t_g[keep], y_norm[keep], err_norm[keep]
+            s_all = seeing[idx] if seeing.ndim == 1 else seeing[core_tile[i], idx]
+            fin = np.isfinite(s_all)
+            if np.count_nonzero(fin) < search.min_epochs:
+                continue
+            s_f = s_all[fin]
+            y_f = y_norm[fin]
+            err_f = err_norm[fin]
+            if np.std(s_f) <= 0 or np.std(y_f) <= 0 or not np.all(err_f > 0):
+                continue
+            seeing_corr[i] = float(np.corrcoef(y_f, s_f)[0, 1])
+            if not abs(seeing_corr[i]) >= search.seeing_corr_threshold:
+                continue
+            s_c = s_f - s_f.mean()
+            sw = 1.0 / err_f
+            design = np.column_stack([np.ones_like(s_c), s_c])
+            beta = np.linalg.lstsq(design * sw[:, None], y_f * sw, rcond=None)[0]
+            y_res = y_f - beta[1] * s_c
+            a = aper_arr[i]
+            t_tile = core_tile[i]
+            n_cbv = int(np.count_nonzero(np.isfinite(cotrend_result.basis[t_tile, a, :, 0])))
+            cbv_rows = cotrend_result.basis[t_tile, a, :n_cbv, :][:, idx][:, fin]
+            metrics3 = fit_star_variability_metrics(t_g[fin], y_res, err_f, cbv_rows, settings)
+            if metrics3 is None:
+                seeing_excluded[i] = True
+                variable_candidate[i] = False
+                continue
+            excess3 = metrics3["rms_std"] / noise_floor[i] if noise_floor[i] > 0 else np.nan
+            if not _passes(excess3, metrics3["von_neumann_significance"], metrics3["ls_fap"]):
+                seeing_excluded[i] = True
+                variable_candidate[i] = False
+
     variable_class = [
         classify_variability(
             bool(variable_candidate[i]),
@@ -591,6 +851,11 @@ def compute_star_variability(
         "variability: %d/%d searched, %d candidates",
         int(searched.sum()), n_stars, int(variable_candidate.sum()),
     )
+    if seeing is not None and search.seeing_guard:
+        logger.info(
+            "variability: %d candidates dropped as PSF-width-correlated (|r| >= %.2f)",
+            int(seeing_excluded.sum()), search.seeing_corr_threshold,
+        )
 
     return StarVariabilityResult(
         searched=searched,
@@ -610,6 +875,8 @@ def compute_star_variability(
         trend_slope=trend_slope,
         trend_significance=trend_sig,
         systematic_excluded=systematic_excluded,
+        seeing_corr=seeing_corr,
+        seeing_excluded=seeing_excluded,
         variable_candidate=variable_candidate,
         variable_class=variable_class,
     )

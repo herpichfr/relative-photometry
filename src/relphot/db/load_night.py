@@ -508,7 +508,8 @@ _VARIABLE_EXTRA_COLS = [
     "variability_searched", "variability_rms_robust", "variability_rms_std",
     "variability_von_neumann", "variability_von_neumann_significance",
     "variability_ls_power", "variability_trend_slope", "variability_trend_significance",
-    "variability_systematic_excluded", "variability_class",
+    "variability_systematic_excluded", "variability_seeing_corr", "variability_seeing_excluded",
+    "variability_class",
 ]
 
 

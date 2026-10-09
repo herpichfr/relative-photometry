@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
+import pytest
 
 from relphot.config import Settings
 from relphot.cotrend import compute_cbvs, detect_systematic_frames
@@ -23,15 +26,22 @@ class _FakeNight:
 
 
 class _FakeTileMap:
-    def __init__(self, core_tile: np.ndarray) -> None:
+    def __init__(self, core_tile: np.ndarray, n_tiles: int | None = None) -> None:
         self.core_tile = core_tile
-        self.n_tiles = int(core_tile.max()) + 1 if core_tile.size else 0
+        if n_tiles is None:
+            n_tiles = int(core_tile.max()) + 1 if core_tile.size else 0
+        self.n_tiles = n_tiles
 
 
 class _FakeComparisonResult:
     def __init__(self, mask: np.ndarray, mag: np.ndarray) -> None:
         self.mask = mask
         self.mag = mag
+
+
+def _settings_with(**kwargs) -> Settings:
+    settings = Settings()
+    return replace(settings, search=replace(settings.search, **kwargs))
 
 
 def _scenario(n_stars: int = 100, n_frames: int = 400, seed: int = 0):
@@ -51,16 +61,20 @@ def _scenario(n_stars: int = 100, n_frames: int = 400, seed: int = 0):
     return night, tilemap, lc, lc_err, epoch_ok, frame_kept, star_best_aper, bjd, mag
 
 
-def _run(night, tilemap, lc, lc_err, epoch_ok, frame_kept, star_best_aper, mask, mag):
-    settings = Settings()
+def _run(
+    night, tilemap, lc, lc_err, epoch_ok, frame_kept, star_best_aper, mask, mag,
+    seeing=None, settings=None, systematic_frames=None,
+):
+    settings = Settings() if settings is None else settings
     comparison_result = _FakeComparisonResult(mask, mag)
     cotrend_result = compute_cbvs(tilemap, comparison_result, lc, frame_kept, settings.search)
-    systematic_frames = detect_systematic_frames(
-        tilemap, comparison_result, lc, frame_kept, settings.search
-    )
+    if systematic_frames is None:
+        systematic_frames = detect_systematic_frames(
+            tilemap, comparison_result, lc, frame_kept, settings.search
+        )
     return compute_star_variability(
         night, tilemap, comparison_result, cotrend_result, lc, lc_err, epoch_ok, frame_kept,
-        star_best_aper, systematic_frames, settings,
+        star_best_aper, systematic_frames, settings, seeing=seeing,
     )
 
 
@@ -145,3 +159,160 @@ def test_eclipse_covering_20_percent_of_points_detected() -> None:
     assert np.isfinite(result.rms_std[target]) and np.isfinite(result.rms_robust[target])
     assert result.excess[target] >= Settings().search.excess_rms_threshold
     assert result.variable_candidate[target]
+
+
+def _seeing_series(bjd: np.ndarray, rng: np.random.Generator, smooth: bool) -> np.ndarray:
+    """Per-frame seeing in pixels with unit-std scatter scaled to 0.3 px about 3.1 px."""
+    if smooth:
+        x = (bjd - bjd[0]) / (bjd[-1] - bjd[0])
+        z = np.sin(2.0 * np.pi * (1.3 * x + 0.2)) + 0.5 * np.sin(2.0 * np.pi * (3.1 * x + 0.7))
+    else:
+        z = rng.standard_normal(bjd.size)
+    z = (z - z.mean()) / z.std()
+    return 3.1 + 0.3 * z
+
+
+def _seeing_scenario(target_extra, seeing_smooth: bool, seed: int):
+    n_stars, n_comp, target = 100, 80, 99
+    night, tilemap, lc, lc_err, epoch_ok, frame_kept, star_best_aper, bjd, mag = _scenario(
+        n_stars=n_stars, seed=seed
+    )
+    seeing = _seeing_series(bjd, np.random.default_rng(seed + 100), seeing_smooth)
+    lc[target, :, 0] += target_extra(bjd, seeing)
+    mask = np.zeros((n_stars, 1), dtype=bool)
+    mask[:n_comp, 0] = True
+    args = (night, tilemap, lc, lc_err, epoch_ok, frame_kept, star_best_aper, mask, mag)
+    return args, seeing, target
+
+
+def test_seeing_driven_star_dropped_with_guard() -> None:
+    """LC = 1 + k (seeing - mean) + white noise is a candidate without the guard, not with it."""
+    args, seeing, target = _seeing_scenario(
+        lambda _bjd, s: 0.1 * (s - s.mean()), seeing_smooth=True, seed=21
+    )
+    base = _run(*args)
+    assert base.variable_candidate[target]
+    assert not base.seeing_excluded[target]
+    assert np.isnan(base.seeing_corr[target])  # guard off: nothing computed
+
+    guarded = _run(*args, seeing=seeing)
+    assert guarded.seeing_corr[target] > Settings().search.seeing_corr_threshold
+    assert guarded.seeing_excluded[target]
+    assert not guarded.variable_candidate[target]
+    assert guarded.variable_class[target] == "none"
+    # the other stars are untouched: not candidates, so never tested
+    assert not guarded.seeing_excluded[:99].any()
+
+    off = _run(*args, seeing=seeing, settings=_settings_with(seeing_guard=False))
+    assert off.variable_candidate[target]
+    assert not off.seeing_excluded[target]
+
+
+def test_variable_uncorrelated_with_seeing_stays_candidate() -> None:
+    period_d = 1.5 / 24.0
+    args, seeing, target = _seeing_scenario(
+        lambda bjd, _s: 0.03 * np.sin(2.0 * np.pi * (bjd - bjd[0]) / period_d),
+        seeing_smooth=False, seed=22,
+    )
+    result = _run(*args, seeing=seeing)
+    assert result.variable_candidate[target]
+    assert not result.seeing_excluded[target]
+    assert np.isfinite(result.seeing_corr[target])
+    assert abs(result.seeing_corr[target]) < Settings().search.seeing_corr_threshold
+
+
+def test_variable_partly_correlated_with_seeing_stays_candidate() -> None:
+    """A real variable that also tracks the seeing is tested, but its residual still passes."""
+    period_d = 1.5 / 24.0
+    args, seeing, target = _seeing_scenario(
+        lambda bjd, s: (
+            0.03 * np.sin(2.0 * np.pi * (bjd - bjd[0]) / period_d) + 0.05 * (s - s.mean())
+        ),
+        seeing_smooth=False, seed=23,
+    )
+    result = _run(*args, seeing=seeing)
+    assert result.seeing_corr[target] >= Settings().search.seeing_corr_threshold
+    assert not result.seeing_excluded[target]
+    assert result.variable_candidate[target]
+
+
+def test_seeing_with_too_few_finite_frames_skips_guard() -> None:
+    args, seeing, target = _seeing_scenario(
+        lambda _bjd, s: 0.1 * (s - s.mean()), seeing_smooth=True, seed=21
+    )
+    seeing = seeing.copy()
+    seeing[: seeing.size - 5] = np.nan
+    result = _run(*args, seeing=seeing)
+    assert result.variable_candidate[target]
+    assert np.isnan(result.seeing_corr[target])
+    assert not result.seeing_excluded[target]
+
+
+def test_seeing_wrong_length_rejected() -> None:
+    args, seeing, _target = _seeing_scenario(
+        lambda _bjd, s: 0.1 * (s - s.mean()), seeing_smooth=True, seed=21
+    )
+    with pytest.raises(ValueError, match="seeing has shape"):
+        _run(*args, seeing=seeing[:-1])
+
+
+def _two_tile_scenario(seed: int):
+    """Seeing-driven target in tile 0 of a two-tile map (tile 1 holds no stars)."""
+    args, seeing, target = _seeing_scenario(
+        lambda _bjd, s: 0.1 * (s - s.mean()), seeing_smooth=True, seed=seed
+    )
+    args = list(args)
+    args[1] = _FakeTileMap(args[1].core_tile, n_tiles=2)
+    noise = np.random.default_rng(seed + 200).standard_normal(seeing.size)
+    unrelated = 3.1 + 0.3 * (noise - noise.mean()) / noise.std()
+    return args, seeing, unrelated, target
+
+
+def test_per_tile_seeing_uses_row_of_core_tile() -> None:
+    """Only the target's tile row carries the seeing signal: dropped; another row: kept."""
+    args, seeing, unrelated, target = _two_tile_scenario(seed=21)
+    own_row = np.vstack([seeing, unrelated])  # core tile 0 carries the signal
+    other_row = np.vstack([unrelated, seeing])  # the signal sits in tile 1, not the target's
+
+    guarded = _run(*args, seeing=own_row)
+    assert guarded.seeing_corr[target] > Settings().search.seeing_corr_threshold
+    assert guarded.seeing_excluded[target]
+    assert not guarded.variable_candidate[target]
+
+    elsewhere = _run(*args, seeing=other_row)
+    assert abs(elsewhere.seeing_corr[target]) < Settings().search.seeing_corr_threshold
+    assert not elsewhere.seeing_excluded[target]
+    assert elsewhere.variable_candidate[target]
+
+
+def test_per_tile_seeing_matches_1d_when_rows_equal() -> None:
+    args, seeing, _unrelated, target = _two_tile_scenario(seed=21)
+    flat = _run(*args, seeing=seeing)
+    tiled = _run(*args, seeing=np.vstack([seeing, seeing]))
+    assert tiled.seeing_excluded[target] == flat.seeing_excluded[target]
+    np.testing.assert_allclose(tiled.seeing_corr, flat.seeing_corr, equal_nan=True)
+
+
+def test_seeing_wrong_2d_shape_rejected() -> None:
+    args, seeing, _unrelated, _target = _two_tile_scenario(seed=21)
+    with pytest.raises(ValueError, match="seeing has shape"):
+        _run(*args, seeing=np.vstack([seeing, seeing, seeing]))  # 3 rows, 2 tiles
+    with pytest.raises(ValueError, match="seeing has shape"):
+        _run(*args, seeing=np.vstack([seeing, seeing])[:, :-1])  # one frame short
+    with pytest.raises(ValueError, match="seeing has shape"):
+        _run(*args, seeing=seeing[None, None, :])  # 3-D
+
+
+def test_seeing_guard_skips_systematic_frames() -> None:
+    """Epochs of flagged systematic frames do not dilute the seeing correlation of a candidate."""
+    args, seeing, target = _seeing_scenario(
+        lambda _bjd, s: 0.1 * (s - s.mean()), seeing_smooth=True, seed=21
+    )
+    lc = args[2]
+    systematic = np.zeros(lc.shape[1], dtype=bool)
+    systematic[100:130] = True
+    lc[target, 100:130, 0] += 0.15
+    result = _run(*args, seeing=seeing, systematic_frames=systematic)
+    assert result.seeing_corr[target] > Settings().search.seeing_corr_threshold
+    assert result.seeing_excluded[target]
+    assert not result.variable_candidate[target]
