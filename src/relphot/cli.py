@@ -106,6 +106,7 @@ from relphot.variables import (
     compute_star_variability,
     flag_known_variables,
     plot_variable_star,
+    tile_seeing,
 )
 
 logger = logging.getLogger(__name__)
@@ -875,6 +876,8 @@ def _search_table_columns(
         "variability_trend_slope": variability_result.trend_slope,
         "variability_trend_significance": variability_result.trend_significance,
         "variability_systematic_excluded": variability_result.systematic_excluded,
+        "variability_seeing_corr": variability_result.seeing_corr,
+        "variability_seeing_excluded": variability_result.seeing_excluded,
         "variability_candidate": variability_result.variable_candidate,
         "variability_class": np.array(variability_result.variable_class, dtype=object),
         "known_variable": variable_match.matched,
@@ -946,7 +949,7 @@ def _run_search(args: argparse.Namespace) -> int:
         )
 
     try:
-        night, _ingest_settings = load_night(args.night)
+        night, ingest_settings = load_night(args.night)
     except (OSError, RelphotError):
         logger.exception("failed to load %s", args.night)
         return 1
@@ -986,9 +989,14 @@ def _run_search(args: argparse.Namespace) -> int:
         "transit search: %.2f s (%d candidates)", t2 - t1, int(transit_result.candidate.sum())
     )
 
+    seeing = (
+        tile_seeing(night, tilemap, ingest_settings.catalog.photometry)
+        if settings.search.seeing_guard
+        else None
+    )
     variability_result = compute_star_variability(
         night, tilemap, comparison_result, cotrend_result, lc, lc_err, epoch_ok, frame_kept,
-        star_best_aper, systematic_frames, settings,
+        star_best_aper, systematic_frames, settings, seeing=seeing,
     )
     t3 = time.monotonic()
     logger.info(
@@ -1216,6 +1224,7 @@ def _run_search(args: argparse.Namespace) -> int:
             "ls_fap": float(variability_result.ls_fap[i]),
             "amplitude": float(variability_result.amplitude[i]),
             "trend_significance": float(variability_result.trend_significance[i]),
+            "seeing_corr": float(variability_result.seeing_corr[i]),
             "variable_class": variable_class[i],
             "known": known,
             "known_name": str(variable_match.name[i]) or str(planet_match.name[i]),
@@ -1645,6 +1654,10 @@ def _run_db_reload_search(args: argparse.Namespace) -> int:
                 f"vetted_kept={report.n_vetted_kept} "
                 f"new_skipped_vetted={report.n_skipped_vetted} "
                 f"new_skipped_no_star={report.n_skipped_no_star} "
+                f"var_unvetted_replaced={report.n_var_deleted} var_new={report.n_var_inserted} "
+                f"var_vetted_kept={report.n_var_vetted_kept} "
+                f"var_new_skipped_vetted={report.n_var_skipped_vetted} "
+                f"var_new_skipped_no_star={report.n_var_skipped_no_star} "
                 f"elapsed={report.elapsed_s:.1f}s"
             )
     finally:
@@ -2234,8 +2247,9 @@ def build_parser() -> argparse.ArgumentParser:
     db_reload_search = db_subparsers.add_parser(
         "reload-search",
         help=(
-            "replace only the unvetted search transit events of loaded nights by those of their "
-            "current *_search_metrics.parquet (vetted events, light curves, ties untouched)"
+            "replace only the unvetted search transit events and variable detections of loaded "
+            "nights by those of their current *_search_metrics.parquet (vetted events, light "
+            "curves, ties untouched)"
         ),
     )
     db_reload_search.add_argument(

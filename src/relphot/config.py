@@ -849,6 +849,18 @@ class SearchSettings:
     #: sigma from the median needed to call the variability "eclipse-like".
     eclipse_depth_sigma: float = 3.0
     eclipse_min_fraction: float = 0.01
+    #: Seeing guard (relphot.variables.compute_star_variability): a variability candidate whose
+    #: light curve correlates with the local PSF width of its core tile (per tile and per frame,
+    #: from the frame's PSFEx model: relphot.variables.tile_seeing; the per-frame PSF FWHM of
+    #: psf_faint_zp.csv where a model is missing) at |Pearson r| >= ``seeing_corr_threshold`` is
+    #: refit with its best-fit linear seeing term removed, and dropped when the residual no
+    #: longer passes the candidate gates. On forced PSF photometry a point-PSF fit to a blended or
+    #: extended source recovers more flux when the PSF is broader (T80S 20251220: 844 candidates
+    #: against 23-318 on normal nights, median profile vs PSF FWHM r = +0.85); the PSF width
+    #: differs across the detector (up to ~1 px between corner and centre), hence per tile.
+    #: ``False`` turns the guard off; it is also off for a night with no usable seeing.
+    seeing_guard: bool = True
+    seeing_corr_threshold: float = 0.5
 
     # --- catalogue cross-match (relphot.catalogs) ---
     catalogs_enabled: bool = True

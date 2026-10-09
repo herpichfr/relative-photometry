@@ -26,6 +26,7 @@ from relphot.db.analyze import analyze
 from relphot.db.coincidence import update_auto_verdicts, update_coincidence
 from relphot.db.connect import resolve_dsn
 from relphot.db.load_night import load_night
+from relphot.db.refresh import refresh_objects
 from relphot.db.reload_search import reload_search_detections
 from relphot.db.schema import init_schema
 from relphot.db.vetted import vetted_det_ids
@@ -447,6 +448,202 @@ def test_reload_search_keeps_a_vetted_event_with_its_id_and_never_orphans_it(
     rep = reload_search_detections(test_conn, root, settings=_SETTINGS)
     assert (rep.n_deleted, rep.n_inserted, rep.n_vetted_kept, rep.n_skipped_vetted) == (0, 0, 1, 1)
     assert [r[0] for r in _transits(test_conn)] == [old[0]]
+
+
+def _set_variable_candidates(root, amplitudes: dict[int, float]) -> None:
+    """Make exactly the stars of ``amplitudes`` (star_id -> amplitude) variability candidates."""
+
+    def edit(sm) -> None:
+        sm["variability_candidate"] = False
+        sm["variability_amplitude"] = np.nan
+        sm["variability_ls_period_days"] = np.nan
+        sm["variability_ls_fap"] = np.nan
+        for star, amp in amplitudes.items():
+            sm.loc[star, "variability_candidate"] = True
+            sm.loc[star, "variability_amplitude"] = amp
+            sm.loc[star, "variability_excess"] = 3.0
+            sm.loc[star, "variability_ls_period_days"] = 0.25 + 0.01 * star
+            sm.loc[star, "variability_ls_fap"] = 1e-4
+            sm.loc[star, "variability_class"] = "periodic"
+
+    _edit_metrics(root, edit)
+
+
+def _variables(conn) -> list[tuple]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT det_id, obj_id, amplitude, status, notes, origin FROM relphot.detection "
+            "WHERE kind = 'variable' ORDER BY det_id"
+        )
+        return cur.fetchall()
+
+
+def _star_objs(conn) -> dict[int, int]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT star_id, obj_id FROM relphot.star_night")
+        return dict(cur.fetchall())
+
+
+def _var_flags(conn, obj_id: int) -> tuple:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT is_var, var_source, class FROM relphot.object WHERE obj_id = %s", (obj_id,)
+        )
+        return cur.fetchone()
+
+
+def _loaded_night_with_variables(test_conn, tmp_path, amplitudes: dict[int, float]):
+    root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
+    _write_night1(root)
+    _set_variable_candidates(root, amplitudes)
+    report = load_night(test_conn, root, settings=_SETTINGS)
+    return root, report.night_id, _star_objs(test_conn)
+
+
+def test_reload_search_replaces_the_unvetted_variable_detections(test_conn, tmp_path) -> None:
+    root, _night_id, objs = _loaded_night_with_variables(test_conn, tmp_path, {2: 0.05, 3: 0.06})
+    old = _variables(test_conn)
+    assert [r[1] for r in old] == [objs[2], objs[3]]
+    assert _var_flags(test_conn, objs[2]) == (True, "auto", "VAR")
+    assert _var_flags(test_conn, objs[3]) == (True, "auto", "VAR")
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT obj_id, amplitude, excess, period, fap, extra FROM relphot.detection "
+            "WHERE kind = 'variable' ORDER BY obj_id"
+        )
+        loaded = cur.fetchall()
+    counts = _counts(test_conn)
+
+    # the same metrics: the rows are rebuilt exactly as load-night built them, with new ids
+    rep = reload_search_detections(test_conn, root, settings=_SETTINGS)
+    assert (rep.n_var_deleted, rep.n_var_inserted, rep.n_var_vetted_kept) == (2, 2, 0)
+    assert (rep.n_var_skipped_vetted, rep.n_var_skipped_no_star) == (0, 0)
+    new = _variables(test_conn)
+    assert {r[0] for r in new}.isdisjoint({r[0] for r in old})
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT obj_id, amplitude, excess, period, fap, extra FROM relphot.detection "
+            "WHERE kind = 'variable' ORDER BY obj_id"
+        )
+        assert cur.fetchall() == loaded
+    assert loaded[0][5]["variability_class"] == "periodic" and "variability_rms_std" in loaded[0][5]
+
+    # a changed search: star 3 is gone, star 2 changed, star 4 is new, star 5 has no star_night
+    _set_variable_candidates(root, {2: 0.07, 4: 0.08, 5: 0.09})
+    rep = reload_search_detections(test_conn, root, settings=_SETTINGS)
+    assert (rep.n_var_deleted, rep.n_var_inserted, rep.n_var_vetted_kept) == (2, 2, 0)
+    assert (rep.n_var_skipped_vetted, rep.n_var_skipped_no_star) == (0, 1)
+    assert [(r[1], round(r[2], 2)) for r in _variables(test_conn)] == [
+        (objs[2], 0.07), (objs[4], 0.08),
+    ]
+    assert _counts(test_conn) == counts  # frames, stars, light curves untouched
+    assert (rep.n_deleted, rep.n_inserted) == (1, 1)  # the transit swap is unchanged
+
+
+def test_reload_search_keeps_the_vetted_variable_detections_and_inserts_no_duplicate(
+    test_conn, tmp_path,
+) -> None:
+    root, _night_id, objs = _loaded_night_with_variables(
+        test_conn, tmp_path, {2: 0.05, 3: 0.06, 4: 0.07}
+    )
+    ids = {r[1]: r[0] for r in _variables(test_conn)}
+    with test_conn.cursor() as cur:
+        cur.execute("UPDATE relphot.detection SET status = 'CONFIRMED' WHERE det_id = %s",
+                    (ids[objs[2]],))
+        cur.execute("UPDATE relphot.detection SET notes = 'RR Lyr?' WHERE det_id = %s",
+                    (ids[objs[3]],))
+    test_conn.commit()
+    old = {r[1]: r for r in _variables(test_conn)}
+
+    # star 2 is no longer a candidate, star 3 still is (moved), star 4 still is, star 0 is new
+    _set_variable_candidates(root, {3: 0.16, 4: 0.17, 0: 0.18})
+    rep = reload_search_detections(test_conn, root, settings=_SETTINGS)
+    assert (rep.n_var_deleted, rep.n_var_vetted_kept, rep.n_var_inserted) == (1, 2, 2)
+    assert (rep.n_var_skipped_vetted, rep.n_var_skipped_no_star) == (1, 0)
+    rows = {r[1]: r for r in _variables(test_conn)}
+    assert set(rows) == {objs[0], objs[2], objs[3], objs[4]} and len(_variables(test_conn)) == 4
+    # vetted: same det_id, nothing changed
+    assert rows[objs[2]] == old[objs[2]] and rows[objs[2]][3] == "CONFIRMED"
+    assert rows[objs[3]] == old[objs[3]] and rows[objs[3]][4] == "RR Lyr?"
+    # unvetted: replaced (new id, new amplitude); a new candidate is inserted
+    assert rows[objs[4]][0] != old[objs[4]][0] and rows[objs[4]][2] == pytest.approx(0.17)
+    assert rows[objs[0]][2] == pytest.approx(0.18)
+    assert _var_flags(test_conn, objs[2]) == (True, "auto", "VAR")
+
+    # a REJECTED one is kept as well and nothing is inserted next to it
+    with test_conn.cursor() as cur:
+        cur.execute("UPDATE relphot.detection SET status = 'REJECTED' WHERE det_id = %s",
+                    (old[objs[3]][0],))
+    test_conn.commit()
+    rep = reload_search_detections(test_conn, root, settings=_SETTINGS)
+    assert (rep.n_var_deleted, rep.n_var_vetted_kept, rep.n_var_inserted) == (2, 2, 2)
+    assert sum(1 for r in _variables(test_conn) if r[1] == objs[3]) == 1
+
+
+def test_reload_search_inserts_no_variable_detection_for_a_reviewed_object(
+    test_conn, tmp_path,
+) -> None:
+    root, night_id, objs = _loaded_night_with_variables(test_conn, tmp_path, {2: 0.05, 3: 0.06})
+    old = {r[1]: r for r in _variables(test_conn)}
+    with test_conn.cursor() as cur:
+        # star 1: reviewed, no variable detection yet; star 2: reviewed and has one (kept)
+        for star in (1, 2):
+            cur.execute(
+                "INSERT INTO relphot.user_night_review (obj_id, night_id, note) "
+                "VALUES (%s, %s, 'looked at')", (objs[star], night_id),
+            )
+    test_conn.commit()
+
+    _set_variable_candidates(root, {1: 0.11, 2: 0.12, 3: 0.13, 4: 0.14})
+    rep = reload_search_detections(test_conn, root, settings=_SETTINGS)
+    assert (rep.n_var_deleted, rep.n_var_vetted_kept, rep.n_var_inserted) == (1, 1, 2)
+    assert (rep.n_var_skipped_vetted, rep.n_var_skipped_no_star) == (2, 0)
+    rows = {r[1]: r for r in _variables(test_conn)}
+    assert set(rows) == {objs[2], objs[3], objs[4]}
+    assert rows[objs[2]] == old[objs[2]]  # vetted by the review row: same id, same amplitude
+    assert rows[objs[3]][2] == pytest.approx(0.13) and rows[objs[3]][0] != old[objs[3]][0]
+
+
+def test_reload_search_refreshes_the_variable_flags_of_the_objects_it_touched(
+    test_conn, tmp_path,
+) -> None:
+    root, _night_id, objs = _loaded_night_with_variables(
+        test_conn, tmp_path, {2: 0.05, 3: 0.06, 0: 0.07}
+    )
+    other_night = _insert_night(test_conn, "20250102")
+    with test_conn.cursor() as cur:
+        # star 3: a person's VAR verdict on another night
+        cur.execute(
+            "INSERT INTO relphot.user_night_review (obj_id, night_id, var_verdict) "
+            "VALUES (%s, %s, 'CONFIRMED')", (objs[3], other_night),
+        )
+    refresh_objects(test_conn, [objs[3]])
+    test_conn.commit()
+    for star in (0, 2, 3):
+        assert _var_flags(test_conn, objs[star])[0] is True
+    assert _var_flags(test_conn, objs[3]) == (True, "manual", "VAR")
+
+    # the new search finds none of them
+    _set_variable_candidates(root, {})
+    rep = reload_search_detections(test_conn, root, settings=_SETTINGS)
+    assert (rep.n_var_deleted, rep.n_var_inserted) == (3, 0)
+    assert _variables(test_conn) == []
+    # nothing but the automatic detection made 0 and 2 variables: the automatic flag goes
+    assert _var_flags(test_conn, objs[2]) == (False, "auto", "UNC")
+    assert _var_flags(test_conn, objs[0]) == (False, "auto", "UNC")
+    # a person's choice stays
+    assert _var_flags(test_conn, objs[3]) == (True, "manual", "VAR")
+
+
+def test_reload_search_leaves_the_variable_detections_when_the_metrics_have_no_candidate_column(
+    test_conn, tmp_path,
+) -> None:
+    root, _night_id, _objs = _loaded_night_with_variables(test_conn, tmp_path, {2: 0.05})
+    old = _variables(test_conn)
+    _edit_metrics(root, lambda sm: sm.drop(columns=["variability_candidate"], inplace=True))
+    rep = reload_search_detections(test_conn, root, settings=_SETTINGS)
+    assert (rep.n_var_deleted, rep.n_var_inserted, rep.n_var_vetted_kept) == (0, 0, 0)
+    assert _variables(test_conn) == old
 
 
 def test_reload_search_needs_a_loaded_night_and_search_metrics(test_conn, tmp_path) -> None:

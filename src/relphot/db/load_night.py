@@ -508,8 +508,23 @@ _VARIABLE_EXTRA_COLS = [
     "variability_searched", "variability_rms_robust", "variability_rms_std",
     "variability_von_neumann", "variability_von_neumann_significance",
     "variability_ls_power", "variability_trend_slope", "variability_trend_significance",
-    "variability_systematic_excluded", "variability_class",
+    "variability_systematic_excluded", "variability_seeing_corr", "variability_seeing_excluded",
+    "variability_class",
 ]
+
+
+def _variable_detection_row(row: object, row_d: dict, obj_id: int, night_id: int) -> tuple:
+    """The ``relphot.detection`` COPY tuple of one variability candidate of the search metrics."""
+    return (
+        obj_id, night_id, "variable",
+        None, None, None, None, None, None,
+        _real_safe(row.variability_amplitude),
+        _real_safe(row.variability_excess),
+        _nan_to_none(row.variability_ls_period_days),
+        _real_safe(row.variability_ls_fap),
+        Jsonb(_row_extra(row_d, _VARIABLE_EXTRA_COLS)),
+        False,
+    )
 
 
 def load_night(
@@ -949,16 +964,7 @@ def load_night(
                         n_transit_detections += 1
                     if row.variability_candidate:
                         detection_rows.append(
-                            (
-                                obj_id, night_id, "variable",
-                                None, None, None, None, None, None,
-                                _real_safe(row.variability_amplitude),
-                                _real_safe(row.variability_excess),
-                                _nan_to_none(row.variability_ls_period_days),
-                                _real_safe(row.variability_ls_fap),
-                                Jsonb(_row_extra(row_d, _VARIABLE_EXTRA_COLS)),
-                                False,
-                            )
+                            _variable_detection_row(row, row_d, obj_id, night_id)
                         )
                         n_variable_detections += 1
 
