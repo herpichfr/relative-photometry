@@ -504,8 +504,10 @@ class DbSettings:
     #: with it (same centre time within the window, similar T14 and depth) ...
     coincidence_min_similar: int = 3
     #: ... and the binomial probability of that many coincidences by chance (events spread
-    #: uniformly over the night) is below this.
-    coincidence_max_p: float = 1e-3
+    #: uniformly over the night) is below this. 5e-2 (1e-3 until 2026-10): a night with ~150
+    #: events within ~2 h has a high chance expectation, and the look-alikes of a systematic
+    #: then have p between 1e-3 and 1 (T80S 20251222: 62 of 71 unrejected events had >= 3).
+    coincidence_max_p: float = 5e-2
     #: Automatic rejection of per-night search transit events from their stored shape
     #: (``relphot db analyze``, :mod:`relphot.db.coincidence`; reasons unioned with the
     #: coincidence veto, a person's status always wins): NO_DIP when the converged trapezoid
@@ -529,6 +531,24 @@ class DbSettings:
     #: the period (or odd multiples of half of it) from this one and the probability of that many
     #: matches by chance is at most ``auto_var_repeat_p_max``.
     auto_var_repeat_p_max: float = 0.01
+    #: PSF_SYSTEMATIC (:mod:`relphot.db.lc_rules`): a search event whose light curve follows the
+    #: per-frame PSF width (``psf_fwhm`` of ``<night dir>/psf/psf_faint_zp.csv``; a night without
+    #: that file is not judged) is rejected when the absolute Pearson correlation of the light
+    #: curve with it is at least ``auto_psf_corr_min`` or when fewer than ``auto_psf_retained_max``
+    #: of the dip's delta chi2 survives a regression on it (plus a constant) ...
+    auto_psf_enabled: bool = True
+    auto_psf_corr_min: float = 0.8
+    auto_psf_retained_max: float = 0.1
+    #: ... judged only with at least this many epochs that have a PSF width.
+    auto_psf_min_epochs: int = 10
+    #: DATA_GAP (:mod:`relphot.db.lc_rules`): a gap is a pause between two consecutive kept
+    #: frames longer than ``auto_gap_cadences`` median cadences and ``auto_gap_min_minutes``; a
+    #: search event whose window overlaps a gap and has fewer than ``auto_gap_min_side_epochs``
+    #: epochs before it or after it (ingress or egress in the gap) is rejected.
+    auto_gap_enabled: bool = True
+    auto_gap_cadences: float = 3.0
+    auto_gap_min_minutes: float = 15.0
+    auto_gap_min_side_epochs: int = 1
     #: Repeated transit events of one object (``relphot db analyze``, :mod:`relphot.db.families`):
     #: two eligible events are linked when both the depth / T14 / ingress match probability and the
     #: probability of a common trapezoid (joint refit of their light curves) are at least this.
@@ -624,6 +644,37 @@ class DbSettings:
             if getattr(self, name) > 1:
                 msg = f"db.{name} must be in (0, 1], got {getattr(self, name)!r}"
                 raise ConfigError(msg)
+        for name in ("auto_psf_enabled", "auto_gap_enabled"):
+            if not isinstance(getattr(self, name), bool):
+                msg = f"db.{name} must be true or false, got {getattr(self, name)!r}"
+                raise ConfigError(msg)
+        for name in ("auto_psf_corr_min", "auto_psf_retained_max"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool) or not isinstance(value, int | float)
+                or not (math.isfinite(value) and 0 < value <= 1)
+            ):
+                msg = f"db.{name} must be a number in (0, 1], got {value!r}"
+                raise ConfigError(msg)
+        for name, lowest in (("auto_psf_min_epochs", 4), ("auto_gap_min_side_epochs", 1)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < lowest:
+                msg = f"db.{name} must be an integer >= {lowest}, got {value!r}"
+                raise ConfigError(msg)
+        value = self.auto_gap_cadences
+        if (
+            isinstance(value, bool) or not isinstance(value, int | float)
+            or not (math.isfinite(value) and value >= 1)
+        ):
+            msg = f"db.auto_gap_cadences must be a number >= 1, got {value!r}"
+            raise ConfigError(msg)
+        value = self.auto_gap_min_minutes
+        if (
+            isinstance(value, bool) or not isinstance(value, int | float)
+            or not (math.isfinite(value) and value >= 0)
+        ):
+            msg = f"db.auto_gap_min_minutes must be a number >= 0, got {value!r}"
+            raise ConfigError(msg)
         for name in (
             "repeat_p_min", "repeat_rho_max_cgs", "repeat_veto_dchi2",
             "repeat_n_sigma_window", "repeat_tc_err_floor_days",

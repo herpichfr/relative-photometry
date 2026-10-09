@@ -1,11 +1,13 @@
 """Automatic verdicts on one night's transit events (``relphot db analyze``).
 
-Three kinds of rule write ``detection.auto_status = 'REJECTED'`` and ``auto_reason`` in ONE
+Four kinds of rule write ``detection.auto_status = 'REJECTED'`` and ``auto_reason`` in ONE
 per-night pass, :func:`update_auto_verdicts`, which unions the reasons of every rule that fires:
 the cross-candidate (coincidence) veto below, the shape rules of :func:`shape_reasons`
-(``EDGE_OUTLIER``, ``NO_DIP``, ``NO_BASELINE``, read from the ``transit_shape`` row) and the
+(``EDGE_OUTLIER``, ``NO_DIP``, ``NO_BASELINE``, read from the ``transit_shape`` row), the
 period rule of :func:`variability_reasons` (``VARIABILITY``, read from the object's period and
-light curves). A person's ``status`` always wins
+light curves) and the light-curve rules of :mod:`relphot.db.lc_rules` (``PSF_SYSTEMATIC``: the
+light curve follows the per-frame PSF width; ``DATA_GAP``: a dip not observed on one side of a gap
+in the night's data). A person's ``status`` always wins
 (:func:`relphot.web.app._effective_status`).
 
 The coincidence veto, see docs/DB_PLAN.md ("Coincident events"). One planet cannot transit two
@@ -68,6 +70,10 @@ nights (but those a person VAR-rejected: their photometry is not reliable) folde
 period of an eclipsing binary is often half the orbital one (:mod:`relphot.dip_variability`); a
 catalogue period is not. The reason names where the period comes from. The thresholds and the
 behaviour for a catalogue period are the same for every star.
+
+``PSF_SYSTEMATIC`` and ``DATA_GAP`` are described in :mod:`relphot.db.lc_rules`; like
+``VARIABILITY`` they read the database but never write it, skip the vetted events, and are
+counted in the report.
 """
 
 from __future__ import annotations
@@ -83,6 +89,7 @@ import psycopg
 from scipy.stats import binom
 
 from relphot.config import DbSettings
+from relphot.db.lc_rules import data_gap_reasons, psf_systematic_reasons
 from relphot.dip_variability import VariabilityVerdict, variability_verdict
 from relphot.objflags import PLANET_CATALOGS
 
@@ -261,6 +268,8 @@ class CoincidenceReport:
     n_no_dip: int = 0
     n_no_baseline: int = 0
     n_variability: int = 0
+    n_psf_systematic: int = 0
+    n_data_gap: int = 0
     #: objects with an event whose automatic verdict (rejected or not) changed
     changed_obj_ids: list[int] = field(default_factory=list)
 
@@ -288,7 +297,10 @@ _INSERT_SQL = """
 """
 
 #: the rules of the verdict pass, in the order their reasons are written
-_RULE_ORDER = ("COINCIDENCE", "EDGE_OUTLIER", "NO_DIP", "NO_BASELINE", "VARIABILITY")
+_RULE_ORDER = (
+    "COINCIDENCE", "EDGE_OUTLIER", "NO_DIP", "NO_BASELINE", "VARIABILITY", "PSF_SYSTEMATIC",
+    "DATA_GAP",
+)
 
 #: the search events of one night that ``VARIABILITY`` may judge (the detection's own tc and
 #: duration, not the trapezoid fit)
@@ -676,6 +688,8 @@ def update_auto_verdicts(
                     fired[rule][det_id] = why
 
             fired["VARIABILITY"] = variability_reasons(cur, night_id, skip, s)
+            fired["PSF_SYSTEMATIC"] = psf_systematic_reasons(cur, night_id, skip, s)
+            fired["DATA_GAP"] = data_gap_reasons(cur, night_id, skip, s)
 
             desired: dict[int, str] = {}
             for rule in _RULE_ORDER:
@@ -713,14 +727,17 @@ def update_auto_verdicts(
             report.n_no_dip += len(fired["NO_DIP"])
             report.n_no_baseline += len(fired["NO_BASELINE"])
             report.n_variability += len(fired["VARIABILITY"])
+            report.n_psf_systematic += len(fired["PSF_SYSTEMATIC"])
+            report.n_data_gap += len(fired["DATA_GAP"])
 
     report.changed_obj_ids = sorted(changed)
     logger.info(
         "auto verdicts: %d nights, %d events judged, %d auto-rejected (coincidence %d, "
-        "edge outlier %d, no dip %d, no baseline %d, variability %d), %d objects changed",
+        "edge outlier %d, no dip %d, no baseline %d, variability %d, PSF systematic %d, data gap "
+        "%d), %d objects changed",
         report.n_nights, report.n_events, report.n_rejected, report.n_coincidence,
         report.n_edge_outlier, report.n_no_dip, report.n_no_baseline, report.n_variability,
-        len(report.changed_obj_ids),
+        report.n_psf_systematic, report.n_data_gap, len(report.changed_obj_ids),
     )
     return report
 
