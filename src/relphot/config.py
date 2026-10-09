@@ -538,7 +538,7 @@ class DbSettings:
     #: of the dip's delta chi2 survives a regression on it (plus a constant) ...
     auto_psf_enabled: bool = True
     auto_psf_corr_min: float = 0.8
-    auto_psf_retained_max: float = 0.3
+    auto_psf_retained_max: float = 0.1
     #: ... judged only with at least this many epochs that have a PSF width.
     auto_psf_min_epochs: int = 10
     #: DATA_GAP (:mod:`relphot.db.lc_rules`): a gap is a pause between two consecutive kept

@@ -143,7 +143,7 @@ def test_psf_verdict_fires_when_most_of_the_dip_is_explained_by_the_width() -> N
     settings = replace(DbSettings(), auto_psf_corr_min=1.0)  # the correlation test cannot fire
     v = psf_systematic_verdict(FRAME_T, flux, err, p, FRAME_T[25], 0.6, settings)
     assert v is not None and not v.corr_hit and v.retained_hit and v.fired
-    assert v.retained < 0.3
+    assert v.retained < 0.1
 
 
 def test_psf_verdict_needs_enough_epochs_with_a_width() -> None:

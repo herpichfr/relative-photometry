@@ -268,7 +268,7 @@ def test_db_coincidence_defaults_and_toml_override(tmp_path) -> None:
 def test_db_psf_and_gap_rule_defaults_toml_override_and_validation(tmp_path) -> None:
     """The PSF_SYSTEMATIC and DATA_GAP settings: defaults, [db] override, round trip, bad values."""
     d = Settings().db
-    assert (d.auto_psf_enabled, d.auto_psf_corr_min, d.auto_psf_retained_max) == (True, 0.8, 0.3)
+    assert (d.auto_psf_enabled, d.auto_psf_corr_min, d.auto_psf_retained_max) == (True, 0.8, 0.1)
     assert d.auto_psf_min_epochs == 10
     assert (d.auto_gap_enabled, d.auto_gap_cadences, d.auto_gap_min_minutes) == (True, 3.0, 15.0)
     assert d.auto_gap_min_side_epochs == 1
