@@ -416,7 +416,8 @@ detection but `relphot db analyze` marks it `auto_status = 'REJECTED'` with `aut
   probability of landing within the window of tc_i is pw_ij (truncated at the span's edges); with M_i shape-similar
   events and pbar_i the mean pw_ij, `n_expected = M_i x pbar_i` and `p_chance = P(Binomial(M_i, pbar_i) >= n_i)`.
 - Rejected iff `n_i >= coincidence_min_similar` and `p_chance < coincidence_max_p`. Defaults (`[db]`): tc_frac 0.1,
-  tc_nsigma 2, t14_ratio 1.5, depth_ratio 2, min_similar 3, max_p 1e-3. On the four T80S nights loaded so far it
+  tc_nsigma 2, t14_ratio 1.5, depth_ratio 2, min_similar 3, max_p 5e-2 (1e-3 until 2026-10; the counts that
+  follow are for 1e-3). On the four T80S nights loaded so far it
   rejects 26/119, 258/423, 66/126 and 6/79 events; with tc randomised over the night it rejects < 0.1 events per night.
 - Effect on classification (`objflags`, `refresh`): a search detection with `auto_status = 'REJECTED'` whose status
   is UNCONFIRMED (or NULL) is treated like a REJECTED one -- not automatic EXOP evidence, not open for review, not the

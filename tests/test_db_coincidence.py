@@ -262,10 +262,8 @@ def test_the_chance_span_is_widened_to_hold_every_event() -> None:
     assert ((res.p_chance >= 0) & (res.p_chance <= 1)).all()
 
 
-def test_events_placed_uniformly_at_random_are_almost_never_rejected() -> None:
-    # a live-like population: T14 and depth spread over a factor of a few, centre times good to
-    # ~1e-3 d with a tail of poorly determined ones (5 % at 0.1 d)
-    n_night, n_events = 60, 400
+def _uniform_random_rejections(settings: DbSettings, n_night: int = 60, n_events: int = 400) -> int:
+    """Events rejected in ``n_night`` nights of ``n_events`` events at uniformly random times."""
     rejected = 0
     for seed in range(n_night):
         rng = np.random.default_rng(1000 + seed)
@@ -274,9 +272,22 @@ def test_events_placed_uniformly_at_random_are_almost_never_rejected() -> None:
         depth = np.exp(rng.normal(-2.59, 1.05, n_events))
         err = np.exp(rng.normal(np.log(1e-3), 1.0, n_events))
         err[rng.random(n_events) < 0.05] = 0.1
-        res = coincidence(tc, t14, depth, err, t_first=T0, t_last=T0 + 0.4, cadence=0.002)
+        res = coincidence(
+            tc, t14, depth, err, t_first=T0, t_last=T0 + 0.4, cadence=0.002, settings=settings
+        )
         rejected += int(res.rejected.sum())
-    assert rejected / n_night < 0.1
+    return rejected
+
+
+def test_events_placed_uniformly_at_random_are_almost_never_rejected() -> None:
+    # a live-like population: T14 and depth spread over a factor of a few, centre times good to
+    # ~1e-3 d with a tail of poorly determined ones (5 % at 0.1 d)
+    strict = replace(DbSettings(), coincidence_max_p=1e-3)
+    assert _uniform_random_rejections(strict) / 60 < 0.1
+    # the default (max_p 5e-2) trades a ~1 % false-rejection rate (4-5 of 400 events per night
+    # here) for catching the look-alikes of a systematic on a crowded night
+    assert DbSettings().coincidence_max_p == 5e-2
+    assert _uniform_random_rejections(DbSettings()) / 60 < 0.02 * 400
 
 
 # --------------------------------------------------------------------------
@@ -533,7 +544,9 @@ def test_nights_are_judged_separately(test_conn) -> None:
     split = [_event(test_conn, o, night2, T0 + 0.05 + 0.08 * k, 2.0, 0.01)
              for k, o in enumerate(objs2)]
     test_conn.commit()
-    report = update_coincidence(test_conn, [night1, night2])
+    # the strict p keeps chance look-alikes of the random background events out of the count
+    strict = replace(DbSettings(), coincidence_max_p=1e-3)
+    report = update_coincidence(test_conn, [night1, night2], strict)
     assert report.n_nights == 2
     assert _auto_rejected(test_conn) == set(cluster1)
     assert not set(split) & _auto_rejected(test_conn)

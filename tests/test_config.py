@@ -251,7 +251,7 @@ def test_db_coincidence_defaults_and_toml_override(tmp_path) -> None:
     d = Settings().db
     assert (d.coincidence_tc_frac, d.coincidence_tc_nsigma) == (0.1, 2.0)
     assert (d.coincidence_t14_ratio, d.coincidence_depth_ratio) == (1.5, 2.0)
-    assert (d.coincidence_min_similar, d.coincidence_max_p) == (3, 1e-3)
+    assert (d.coincidence_min_similar, d.coincidence_max_p) == (3, 5e-2)
     cfg = tmp_path / "cfg.toml"
     cfg.write_text(
         "[db]\ncoincidence_tc_frac = 0.2\ncoincidence_tc_nsigma = 3\ncoincidence_t14_ratio = 2\n"
@@ -263,6 +263,36 @@ def test_db_coincidence_defaults_and_toml_override(tmp_path) -> None:
     assert (s.db.coincidence_min_similar, s.db.coincidence_max_p) == (5, 1e-4)
     assert settings_from_dict(settings_to_dict(s)).db == s.db
     assert s.db.max_expected_noise == Settings().db.max_expected_noise  # the rest is untouched
+
+
+def test_db_psf_and_gap_rule_defaults_toml_override_and_validation(tmp_path) -> None:
+    """The PSF_SYSTEMATIC and DATA_GAP settings: defaults, [db] override, round trip, bad values."""
+    d = Settings().db
+    assert (d.auto_psf_enabled, d.auto_psf_corr_min, d.auto_psf_retained_max) == (True, 0.8, 0.3)
+    assert d.auto_psf_min_epochs == 10
+    assert (d.auto_gap_enabled, d.auto_gap_cadences, d.auto_gap_min_minutes) == (True, 3.0, 15.0)
+    assert d.auto_gap_min_side_epochs == 1
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text(
+        "[db]\nauto_psf_enabled = false\nauto_psf_corr_min = 0.9\nauto_psf_retained_max = 0.2\n"
+        "auto_psf_min_epochs = 12\nauto_gap_enabled = false\nauto_gap_cadences = 4\n"
+        "auto_gap_min_minutes = 0\nauto_gap_min_side_epochs = 2\n"
+    )
+    s = load_settings(cfg)
+    assert s.db.auto_psf_enabled is False and s.db.auto_gap_enabled is False
+    assert (s.db.auto_psf_corr_min, s.db.auto_psf_retained_max) == (0.9, 0.2)
+    assert (s.db.auto_psf_min_epochs, s.db.auto_gap_min_side_epochs) == (12, 2)
+    assert (s.db.auto_gap_cadences, s.db.auto_gap_min_minutes) == (4, 0)
+    assert settings_from_dict(settings_to_dict(s)).db == s.db
+    for body in (
+        "auto_psf_enabled = 1", "auto_gap_enabled = \"yes\"", "auto_psf_corr_min = 0",
+        "auto_psf_corr_min = 1.5", "auto_psf_retained_max = 0", "auto_psf_min_epochs = 3",
+        "auto_gap_min_side_epochs = 0", "auto_gap_cadences = 0.5", "auto_gap_min_minutes = -1",
+    ):
+        bad = tmp_path / "bad.toml"
+        bad.write_text(f"[db]\n{body}\n")
+        with pytest.raises(ConfigError):
+            load_settings(bad)
 
 
 def test_db_repeat_event_defaults_and_toml_override(tmp_path) -> None:
