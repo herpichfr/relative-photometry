@@ -13,6 +13,9 @@ frames where it was refined (>= OFF_NMIN frames) -> psf_work/pos_offsets.csv (NU
 Pass 3 (all frames): as pass 2, but every star at its catalogue position + its fixed offset (through each frame's WCS) and no per-frame
 refinement -> psf_work/raw/<stem>.pkl (dx, dy = the applied offset in px).  (The refinement gates depend on the seeing, so a star with a
 ~1 px master-position error switched between refined and unrefined frames: two-step light curves, tests/reports/twostep_psf_REPORT.md.)
+The pass-3 fit half-size is the same for every frame of the night (night_hs(); PSF_HS_K=0 restores the per-frame ceil(2.2 FWHM) of psfphot.fit_frame): a
+half-size that stepped between 7, 8 and 9 px with the seeing changed the stamp, the fitted neighbours and the sky plane from frame to frame, and the
+star-specific fluxes followed it.
 
 Environment: PSF_OUT (required) output dir; PSF_PROD (default /mnt/sto01/<TEL>/reduced/<night>) night dir holding <stem>_proc.fits;
 PSF_FORCED (default $PSF_PROD/forced) forced catalogues + forced_reference.csv; PSF_CATDIR (default $PSF_PROD) <stem>_proc_catalog.csv.
@@ -49,6 +52,8 @@ for d in ('psfex', 'raw_ref', 'raw', 'log', 'pass1'):
 STATIC = None
 POSOFF = None      # pass 3: DataFrame indexed by NUMBER with the fixed sky offsets dxi, deta (arcsec)
 OFF_NMIN = 3       # a star gets a fixed offset when it was refined in at least this many pass-2 frames
+HS_K = float(os.environ.get('PSF_HS_K', '2.0'))   # pass 3: night-constant fit half-size = ceil(HS_K * median PSFEx FWHM) (see night_hs); 0 = per-frame default
+HS_NIGHT = None    # pass 3: that half-size [px] (None = per-frame default of psfphot.fit_frame)
 
 def frame_offsets(stem):
     """pixel offsets (n,2) of the forced-catalogue rows of `stem`: the fixed sky offsets POSOFF through the frame WCS (0 for stars without one)"""
@@ -81,6 +86,14 @@ def psf_usable(psfp):
         return int(h.get('ACCEPTED', 0)) > 0 and abs(float(h.get('PSF_SAMP', 0.0)) - 1.0) < 1e-6
     except Exception:
         return False
+
+def night_hs(stems):
+    """pass-3 fit half-size [px], one value for every frame of the night: max(ceil(HS_K * median PSFEx FWHM), ceil(1.6 * max PSFEx FWHM)) clamped to 6..17;
+    None (per-frame ceil(2.2 FWHM)) when HS_K <= 0 or no frame has a usable PSF model"""
+    if HS_K <= 0: return None
+    fw = [float(fits.getheader(p, 1)['PSF_FWHM']) for p in (f'{W}/psfex/{s}.psf' for s in stems) if os.path.exists(p) and psf_usable(p)]
+    if not fw: return None
+    return int(min(17, max(6, np.ceil(HS_K * np.median(fw)), np.ceil(1.6 * np.max(fw)))))
 
 def make_psf(stem):
     cfg = CFG[tel]; psfp = f'{W}/psfex/{stem}.psf'
@@ -124,7 +137,7 @@ def work(args):
             kw = dict(peel=False, use_det=False, extra_xy=xy)
             if passno == 3:
                 off = frame_offsets(stem)
-                kw.update(xy_off=off, refine=False)
+                kw.update(xy_off=off, refine=False, h_override=HS_NIGHT)
         out, info = psfphot.fit_frame(f'{PROD}/{stem}_proc.fits', f'{FORCED}/{stem}_proc_forced_catalog.csv',
                                       f'{CATDIR}/{stem}_proc_catalog.csv', psfp, CFG[tel]['scale'], **kw)
         info.update(stem=stem, t_sex=tse, t_psfex=tpx, minsn=sn, ttotal=time.time() - t0, passno=passno)
@@ -253,6 +266,8 @@ if __name__ == '__main__':
         POSOFF = build_offsets(stems)
     else:
         POSOFF = pd.read_csv(f'{W}/pos_offsets.csv').set_index('NUMBER'); print('using existing pos_offsets.csv', len(POSOFF))
+    HS_NIGHT = night_hs(stems)
+    print('pass 3 fit half-size (night-constant):', HS_NIGHT, flush=True)
     t2 = time.time(); err3 = []
     todo = [s for s in stems if not os.path.exists(f'{W}/raw/{s}.pkl')]
     print(tel, night, 'pass 3:', len(todo), 'frames to do', flush=True)
