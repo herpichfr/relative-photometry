@@ -1,9 +1,129 @@
+:root {
+    color-scheme: light dark;
+
+    --bg: #f7f7f9;
+    --text: #1a1a1a;
+    --panel-bg: white;
+    --popup-bg: white;
+    --border: #ddd;
+    --border-strong: #ccc;
+    --border-row: #e5e5e5;
+    --border-neutral: #999;
+    --border-flag: #bbb;
+    --shadow-sm: rgba(0, 0, 0, 0.05);
+    --shadow-pop: rgba(0, 0, 0, 0.2);
+
+    --text-muted: #555;
+    --text-muted-2: #666;
+    --text-muted-3: #444;
+    --text-dim: #777;
+
+    --th-bg: #f0f0f2;
+    --th-hover-bg: #e0e0e2;
+    --row-hover-bg: #f5f8fc;
+    --row-even-bg: #fafafa;
+    --row-superseded-bg: #f4f4f4;
+
+    --btn-bg: #2b6cb0;
+    --btn-hover-bg: #1e4e8c;
+    --btn-text: white;
+    --btn-disabled-bg: #aaa;
+
+    --link: #2b6cb0;
+    --accent: #06c;
+    --focus: #007bff;
+    --input-bg: Field;
+    --input-text: FieldText;
+
+    --current-bg: #dbe9fb;
+    --current-hover-bg: #cfe1f8;
+
+    --error: #b00020;
+    --advisory: rgb(190, 95, 0);
+
+    --ok: #2e7d32;
+    --ok-bg: #e8f5e9;
+    --rejected-bg: #fdecee;
+
+    --warn-bg: #fff4d6;
+    --warn-bg-hover: #ffecb3;
+    --warn-text: #7a5200;
+    --warn-border: #e0b84d;
+
+    --done-bg: #e3f4e6;
+    --done-text: #1b6b2c;
+    --done-border: #8ccf9b;
+
+    --failed-bg: #fde7ea;
+    --failed-border: #e59aa5;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #121417;
+        --text: #e6e7ea;
+        --panel-bg: #1b1e23;
+        --popup-bg: #262a31;
+        --border: #3a3f47;
+        --border-strong: #4a505a;
+        --border-row: #2d3138;
+        --border-neutral: #7a808a;
+        --border-flag: #555b65;
+        --shadow-sm: rgba(0, 0, 0, 0.4);
+        --shadow-pop: rgba(0, 0, 0, 0.6);
+
+        --text-muted: #b0b5bd;
+        --text-muted-2: #a8adb5;
+        --text-muted-3: #c4c8ce;
+        --text-dim: #9298a1;
+
+        --th-bg: #262a31;
+        --th-hover-bg: #333842;
+        --row-hover-bg: #232a36;
+        --row-even-bg: #1f2227;
+        --row-superseded-bg: #1c1f24;
+
+        --btn-bg: #2b6cb0;
+        --btn-hover-bg: #2f78bf;
+        --btn-text: white;
+        --btn-disabled-bg: #4a4f58;
+
+        --link: #6aa7e8;
+        --accent: #4da3ff;
+        --focus: #4da3ff;
+        --input-bg: #1f2227;
+        --input-text: #e6e7ea;
+
+        --current-bg: #1f3450;
+        --current-hover-bg: #264063;
+
+        --error: #ff6b81;
+        --advisory: #ffa94d;
+
+        --ok: #6fcf79;
+        --ok-bg: #16301a;
+        --rejected-bg: #3a1a20;
+
+        --warn-bg: #3a3017;
+        --warn-bg-hover: #4a3d1b;
+        --warn-text: #f0c970;
+        --warn-border: #8a6d1f;
+
+        --done-bg: #16301a;
+        --done-text: #7fd98c;
+        --done-border: #2f6b3a;
+
+        --failed-bg: #3a1a20;
+        --failed-border: #8a3a47;
+    }
+}
+
 body {
-    font-family: 'system-ui', 'Segoe UI', Roboto, Arial, sans-serif;
+    font-family: system-ui, 'Segoe UI', Roboto, Arial, sans-serif;
     max-width: 1280px;
     margin: 0 auto;
-    background: #f7f7f9;
-    color: #1a1a1a;
+    background: var(--bg);
+    color: var(--text);
     font-size: 14px;
     line-height: 1.4;
 }
@@ -14,7 +134,7 @@ body {
 
 .app-header {
     padding: 1rem 0;
-    border-bottom: 1px solid #ddd;
+    border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
     gap: 1rem;
@@ -28,9 +148,9 @@ body {
 }
 
 .panel {
-    background: white;
-    border: 1px solid #ddd;
-    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+    background: var(--panel-bg);
+    border: 1px solid var(--border);
+    box-shadow: 0 2px 4px var(--shadow-sm);
     border-radius: 6px;
     padding: 1.25rem 1.5rem;
     margin-bottom: 1.5rem;
@@ -62,8 +182,8 @@ body {
 }
 
 button {
-    background: #2b6cb0;
-    color: white;
+    background: var(--btn-bg);
+    color: var(--btn-text);
     padding: 0.35rem 0.5rem;
     border: none;
     border-radius: 4px;
@@ -73,11 +193,11 @@ button {
 }
 
 button:hover {
-    background: #1e4e8c;
+    background: var(--btn-hover-bg);
 }
 
 button:disabled {
-    background: #aaa;
+    background: var(--btn-disabled-bg);
     cursor: not-allowed;
 }
 
@@ -91,7 +211,7 @@ button:disabled {
 }
 
 fieldset {
-    border: 1px solid #ccc;
+    border: 1px solid var(--border-strong);
     border-radius: 4px;
     padding: 0.5rem;
 }
@@ -108,7 +228,7 @@ legend {
 }
 
 .error {
-    color: #b00020;
+    color: var(--error);
     margin: 0.5rem 0;
 }
 
@@ -126,35 +246,35 @@ table {
 thead th {
     position: sticky;
     top: 0;
-    background: #f0f0f2;
+    background: var(--th-bg);
     font-weight: bold;
 }
 
 th,
 td {
     padding: 0.4rem 0.6rem;
-    border-bottom: 1px solid #e5e5e5;
+    border-bottom: 1px solid var(--border-row);
     text-align: left;
     font-size: 13px;
 }
 
 th:hover {
-    background: #e0e0e2;
+    background: var(--th-hover-bg);
 }
 
 tbody tr:hover {
-    background: #f5f8fc;
+    background: var(--row-hover-bg);
 }
 
 tbody tr:nth-child(even) {
-    background: #fafafa;
+    background: var(--row-even-bg);
 }
 
 #detail-meta th {
     width: 160px;
     font-weight: normal;
     text-align: right;
-    color: #555;
+    color: var(--text-muted);
 }
 
 #detail-meta td {
@@ -187,6 +307,15 @@ tbody tr:nth-child(even) {
     margin-bottom: 0.5rem;
 }
 
+/* Plotly figures keep the light-mode look (white paper, black text) in a dark page: the
+   container is white and light-scheme once Plotly has drawn into it (an empty one stays
+   transparent). The layout/trace colours are not touched in app.js. */
+.plot.js-plotly-plot,
+#plot-similar.js-plotly-plot {
+    background: white;
+    color-scheme: light;
+}
+
 #night-buttons {
     display: flex;
     gap: 0.5rem;
@@ -202,29 +331,29 @@ tbody tr:nth-child(even) {
 
 .note {
     font-style: italic;
-    color: #666;
+    color: var(--text-muted-2);
     margin-top: 0.4rem;
 }
 
 /* the night-level note of an unguided night whose advisory FLAGS bits were accepted */
 .advisory-note {
-    color: rgb(190, 95, 0);
+    color: var(--advisory);
 }
 
 .warn {
-    color: #b00020;
+    color: var(--error);
     font-weight: bold;
 }
 
 /* an event an automatic rule rejected (coincidence, edge outlier, no dip, no baseline); a person's status still applies */
 .auto-reject {
-    color: #b00020;
+    color: var(--error);
     font-size: 0.85em;
     margin-top: 0.2rem;
 }
 
 .auto-reject-reason {
-    color: #666;
+    color: var(--text-muted-2);
     font-size: 0.85em;
     max-width: 22rem;
 }
@@ -232,34 +361,34 @@ tbody tr:nth-child(even) {
 /* a transit event's status in the Transit events / Detections tables (read-only) */
 .event-status {
     display: inline-block;
-    border: 1px solid #999;
+    border: 1px solid var(--border-neutral);
     border-radius: 3px;
     padding: 0 5px;
     font-size: 0.85em;
     font-weight: bold;
-    color: #555;
+    color: var(--text-muted);
 }
 
 .event-status.confirmed {
-    border-color: #2e7d32;
-    color: #2e7d32;
-    background: #e8f5e9;
+    border-color: var(--ok);
+    color: var(--ok);
+    background: var(--ok-bg);
 }
 
 .event-status.rejected {
-    border-color: #b00020;
-    color: #b00020;
-    background: #fdecee;
+    border-color: var(--error);
+    color: var(--error);
+    background: var(--rejected-bg);
 }
 
 /* a transit event another event of its light curve superseded (RERUN of the same transit) */
 tr.superseded td {
-    color: #777;
-    background: #f4f4f4;
+    color: var(--text-dim);
+    background: var(--row-superseded-bg);
 }
 
 .superseded-note {
-    color: #555;
+    color: var(--text-muted);
     font-size: 0.85em;
     font-style: italic;
     margin-top: 0.2rem;
@@ -267,7 +396,7 @@ tr.superseded td {
 
 .kept-tag {
     margin-left: 0.4rem;
-    color: #2e7d32;
+    color: var(--ok);
     font-size: 0.85em;
 }
 
@@ -354,31 +483,31 @@ details.similar-events summary {
 }
 
 .similar-status {
-    border: 2px solid #999;
+    border: 2px solid var(--border-neutral);
     border-radius: 4px;
     padding: 2px 6px;
     font-size: 12px;
     font-weight: bold;
     text-align: center;
-    color: #555;
+    color: var(--text-muted);
 }
 
 .similar-status small {
     display: block;
     font-weight: normal;
-    color: #666;
+    color: var(--text-muted-2);
 }
 
 .similar-status.confirmed {
-    border-color: #2e7d32;
-    color: #2e7d32;
-    background: #e8f5e9;
+    border-color: var(--ok);
+    color: var(--ok);
+    background: var(--ok-bg);
 }
 
 .similar-status.rejected {
-    border-color: #b00020;
-    color: #b00020;
-    background: #fdecee;
+    border-color: var(--error);
+    color: var(--error);
+    background: var(--rejected-bg);
 }
 
 .similar-cell .similar-notes {
@@ -387,7 +516,7 @@ details.similar-events summary {
     overflow-y: auto;
     white-space: pre-wrap;
     font-size: 11px;
-    color: #444;
+    color: var(--text-muted-3);
 }
 
 .rerun-entry label, #rerun-toggle {
@@ -397,19 +526,19 @@ details.similar-events summary {
 }
 
 .rerun-entry {
-    border: 1px solid #ccc;
+    border: 1px solid var(--border-strong);
     padding: 0.5rem 0.75rem;
     margin: 0.5rem 0;
 }
 
 .rerun-entry.active {
-    border-color: #06c;
+    border-color: var(--accent);
 }
 
 /* the From/To/Predict row of the predicted transit windows: looks like a rerun entry, but must not be
    one (app.js walks every .rerun-entry as a rerun form) */
 .repeat-predict-row {
-    border: 1px solid #ccc;
+    border: 1px solid var(--border-strong);
     padding: 0.5rem 0.75rem;
     margin: 0.5rem 0;
 }
@@ -430,8 +559,10 @@ input,
 select,
 textarea {
     padding: 0.35rem 0.5rem;
-    border: 1px solid #ccc;
+    border: 1px solid var(--border-strong);
     border-radius: 4px;
+    background: var(--input-bg);
+    color: var(--input-text);
     font-size: inherit;
     transition: border-color 0.3s;
 }
@@ -439,16 +570,16 @@ textarea {
 input:focus,
 select:focus,
 textarea:focus {
-    border-color: #007bff;
+    border-color: var(--focus);
 }
 
 /* a night with an automatic event still awaiting the person's verdict */
 tbody tr.needs-review {
-    background: #fff4d6;
+    background: var(--warn-bg);
 }
 
 tbody tr.needs-review:hover {
-    background: #ffecb3;
+    background: var(--warn-bg-hover);
 }
 
 #detail-night-reviews input[type="text"] {
@@ -458,21 +589,21 @@ tbody tr.needs-review:hover {
 
 /* the object loaded in the detail panel */
 tbody tr.current-object {
-    background: #dbe9fb;
+    background: var(--current-bg);
 }
 
 tbody tr.current-object:hover {
-    background: #cfe1f8;
+    background: var(--current-hover-bg);
 }
 
 tbody tr.current-object td:first-child {
-    border-left: 3px solid #2b6cb0;
+    border-left: 3px solid var(--link);
 }
 
 .obj-id {
     font-weight: normal;
     font-size: 0.9em;
-    color: #555;
+    color: var(--text-muted);
 }
 
 /* RERUN status: queued/running, done, failed (results table, detail header, top bar) */
@@ -496,25 +627,25 @@ td .rerun-badge {
 }
 
 .rerun-badge.pending {
-    background: #fff4d6;
-    color: #7a5200;
-    border-color: #e0b84d;
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    border-color: var(--warn-border);
 }
 
 .rerun-badge.done {
-    background: #e3f4e6;
-    color: #1b6b2c;
-    border-color: #8ccf9b;
+    background: var(--done-bg);
+    color: var(--done-text);
+    border-color: var(--done-border);
 }
 
 .rerun-badge.failed {
-    background: #fde7ea;
-    color: #b00020;
-    border-color: #e59aa5;
+    background: var(--failed-bg);
+    color: var(--error);
+    border-color: var(--failed-border);
 }
 
 button.rerun-badge.pending:hover {
-    background: #ffecb3;
+    background: var(--warn-bg-hover);
 }
 
 #rerun-global {
@@ -528,16 +659,16 @@ button.rerun-badge.pending:hover {
     z-index: 900;
     min-width: 16rem;
     padding: 0.4rem 0.6rem;
-    background: white;
-    border: 1px solid #ddd;
+    background: var(--popup-bg);
+    border: 1px solid var(--border);
     border-radius: 6px;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    box-shadow: 0 2px 8px var(--shadow-pop);
 }
 
 #rerun-list a {
     display: block;
     padding: 0.15rem 0;
-    color: #2b6cb0;
+    color: var(--link);
     white-space: nowrap;
 }
 
@@ -558,42 +689,42 @@ button.rerun-badge.pending:hover {
     gap: 0.5rem;
     align-items: center;
     padding: 0.5rem 0.75rem;
-    background: white;
-    border: 1px solid #ddd;
-    border-left: 4px solid #2b6cb0;
+    background: var(--popup-bg);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--link);
     border-radius: 6px;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    box-shadow: 0 2px 8px var(--shadow-pop);
 }
 
 .rerun-notice.done {
-    border-left-color: #1b6b2c;
+    border-left-color: var(--done-text);
 }
 
 .rerun-notice.failed {
-    border-left-color: #b00020;
+    border-left-color: var(--error);
 }
 
 /* Repeated-event candidates: a family block, the stale badge, alias statuses */
 .stale-badge {
     display: inline-block;
     padding: 0.1rem 0.5rem;
-    border: 1px solid #e0b84d;
+    border: 1px solid var(--warn-border);
     border-radius: 999px;
-    background: #fff4d6;
-    color: #7a5200;
+    background: var(--warn-bg);
+    color: var(--warn-text);
     font-size: 12px;
     font-weight: bold;
     vertical-align: middle;
 }
 
 .repeat-family {
-    border: 1px solid #ccc;
+    border: 1px solid var(--border-strong);
     padding: 0.5rem 0.75rem;
     margin: 0.6rem 0;
 }
 
 .repeat-family.stale {
-    border-color: #e0b84d;
+    border-color: var(--warn-border);
 }
 
 .repeat-family h4 {
@@ -605,30 +736,30 @@ button.rerun-badge.pending:hover {
 }
 
 .repeat-family .alias-allowed {
-    color: #1b6b2c;
+    color: var(--done-text);
     font-weight: bold;
 }
 
 .repeat-family tr.alias-vetoed td {
-    color: #777;
+    color: var(--text-dim);
 }
 
 .repeat-flag {
     display: inline-block;
     margin-right: 0.3rem;
     padding: 0 0.35rem;
-    border: 1px solid #bbb;
+    border: 1px solid var(--border-flag);
     border-radius: 4px;
     font-size: 0.85em;
 }
 
 .repeat-flag.warn-flag {
-    border-color: #e0b84d;
-    background: #fff4d6;
+    border-color: var(--warn-border);
+    background: var(--warn-bg);
 }
 
 .loose-mark {
     margin-left: 0.3rem;
     font-size: 0.85em;
-    color: #7a5200;
+    color: var(--warn-text);
 }
