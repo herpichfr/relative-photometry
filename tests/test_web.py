@@ -2504,6 +2504,138 @@ console.log(JSON.stringify(out));
     assert [p["n"] for p in out["short"]] == [2, 2]  # fewer points than the box: all edge windows
 
 
+def test_front_end_figure_export_is_publication_styled() -> None:
+    """Run the pure figure-export functions of app.js under node (skipped without node):
+    `publicationFigure` re-styles a copy of a plot for print, `crc32` and `pngWithDpi` tag a PNG with
+    its resolution (a pHYs chunk right after IHDR, replacing any other)."""
+    import json
+    import shutil
+    import struct
+    import subprocess
+    import zlib
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    js = (resources.files("relphot.web") / "static" / "app.js").read_text()
+    src = "\n".join(_js_function_body(js, name) for name in ("publicationFigure", "crc32", "pngWithDpi"))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    ihdr = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+    old_phys = chunk(b"pHYs", struct.pack(">IIB", 2835, 2835, 1))  # 72 dpi, to be replaced
+    text = chunk(b"tEXt", b"Comment\x00kept")
+    iend = chunk(b"IEND", b"")
+    png = b"\x89PNG\r\n\x1a\n" + ihdr + old_phys + text + iend
+
+    script = src + """
+const png = new Uint8Array(%s);
+const data = [
+  { x: [1, 2], y: [1, 2], mode: "markers", marker: { size: 5, line: { width: 2 } }, name: "night",
+    error_y: { type: "data", array: [0.1, 0.1], thickness: 3, width: 0 } },
+  { x: [1, 2], y: [1, 1], mode: "lines+markers", line: { width: 1, color: "grey" }, marker: { size: [3, 4] },
+    name: "star 1", meta: { exportGroup: "comparison stars" } },
+  { x: [1, 2], y: [2, 2], mode: "lines+markers", line: { width: 1 }, marker: { size: 3 },
+    name: "star 2", meta: { exportGroup: "comparison stars" } },
+  { x: [1, 2], y: [3, 3], mode: "markers", name: "legend-hidden", visible: "legendonly" },
+];
+const layout = {
+  xaxis: { title: { text: "BJD_TDB - 2460000" }, range: [0.5, 2.5], autorange: false, mirror: true },
+  yaxis: { title: { text: "apparent mag" }, autorange: "reversed", domain: [0.3, 1] },
+  xaxis2: { anchor: "y2", matches: "x", showticklabels: true },
+  yaxis2: { title: { text: "O-C" }, domain: [0, 0.2], anchor: "x2", zeroline: true },
+  shapes: [
+    { type: "line", name: "time-marker", line: { width: 1.2 } },
+    { type: "line", line: { color: "red" } },
+  ],
+  annotations: [{ text: "T14", y: 1, yref: "paper", yanchor: "bottom", font: { size: 20 } }],
+  title: { text: "combined" },
+  selections: [{ type: "rect" }],
+  template: {}, width: 999, height: 999, margin: { t: 20 },
+};
+const before = JSON.stringify({ data, layout });
+const page = { widthIn: 7, heightIn: 4.2, font: 10 };
+const main = publicationFigure(data, layout, { ...page, legend: true, title: "" });
+const titled = publicationFigure(data, layout, { ...page, legend: false, title: "TOI-1, 2025-09-09" });
+const flat = publicationFigure(data.slice(0, 1), { xaxis: {}, yaxis: {} }, { widthIn: 3.5, heightIn: 2.6, font: 8, legend: true, title: "" });
+const poster = publicationFigure(data.slice(0, 1), { xaxis: {}, yaxis: {} }, { widthIn: 10, heightIn: 6, font: 16, legend: true, title: "" });
+const out = {
+  mutated: JSON.stringify({ data, layout }) !== before,
+  main, titled, flat, poster,
+  iend: crc32(new Uint8Array([73, 69, 78, 68])),
+  png: Array.from(pngWithDpi(png, 300)),
+  png600: Array.from(pngWithDpi(png, 600)),
+};
+console.log(JSON.stringify(out));
+""" % json.dumps(list(png))
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+    out = json.loads(done.stdout)
+
+    assert out["mutated"] is False  # the plot's own data and layout are not touched
+    fig = out["main"]
+    lay = fig["layout"]
+    assert (fig["width"], fig["height"]) == (504, round(4.2 * 72 * 1.3))  # a residual panel: taller
+    assert (lay["width"], lay["height"]) == (fig["width"], fig["height"])
+    assert lay["autosize"] is False and lay["dragmode"] is False and lay["hovermode"] is False
+    assert lay["paper_bgcolor"] == "white" and lay["font"]["size"] == 10
+    assert "selections" not in lay and "template" not in lay and "title" not in lay
+    assert [s.get("name") for s in lay["shapes"]] == [None]  # the time marker is not exported
+    assert lay["shapes"][0]["line"]["width"] == pytest.approx(1.6)  # default 2 x 0.8
+    assert lay["annotations"][0]["font"] == {"size": 8, "color": "black"}
+    assert lay["annotations"][0]["yanchor"] == "top"  # a label above the plot area moves inside it
+    assert lay["xaxis"]["title"]["text"] == "BJD<sub>TDB</sub> − 2460000"
+    assert lay["xaxis"]["range"] == [0.5, 2.5] and lay["xaxis"]["autorange"] is False  # the zoom
+    assert lay["yaxis"]["autorange"] == "reversed" and lay["yaxis"]["domain"] == [0.3, 1]
+    assert lay["yaxis"]["tickfont"]["size"] == 10 and lay["yaxis2"]["tickfont"]["size"] == 8.5
+    assert lay["yaxis2"]["title"]["font"]["size"] == 8.5
+    assert lay["yaxis"]["zeroline"] is False and lay["yaxis2"]["zeroline"] is True
+    for key in ("xaxis", "yaxis", "xaxis2", "yaxis2"):
+        ax = lay[key]
+        assert ax["ticks"] == "inside" and ax["mirror"] == "ticks" and ax["showline"] is True
+        assert ax["minor"]["ticks"] == "inside" and ax["showgrid"] is False and ax["automargin"] is True
+    assert lay["legend"]["orientation"] == "h" and lay["legend"]["y"] > 1  # above the plot area
+    assert "showlegend" not in lay
+    names = [t["name"] for t in fig["data"]]
+    assert names == ["night", "comparison stars", "comparison stars"]  # legend-hidden one is dropped
+    assert [t.get("showlegend") for t in fig["data"]] == [None, True, False]  # one entry per group
+    assert fig["data"][0]["marker"]["size"] == pytest.approx(3.5)  # 5 x 0.7 at 10 pt
+    assert fig["data"][0]["marker"]["line"]["width"] == pytest.approx(1.6)
+    assert fig["data"][1]["marker"]["size"] == pytest.approx([2.1, 2.8])
+    assert fig["data"][1]["line"]["width"] == pytest.approx(0.8)
+    err = fig["data"][0]["error_y"]
+    assert err["thickness"] == pytest.approx(1.2) and err["width"] == 0  # caps stay off
+    titled = out["titled"]["layout"]
+    assert titled["title"]["text"] == "TOI-1, 2025-09-09" and titled["title"]["x"] == 0
+    assert titled["showlegend"] is False and "legend" not in titled
+    assert titled["title"]["automargin"] is True and titled["title"]["yref"] == "container"  # room for it
+    assert out["flat"]["height"] == round(2.6 * 72) and out["flat"]["layout"]["font"]["size"] == 8
+    assert out["flat"]["data"][0]["marker"]["size"] == pytest.approx(5 * 0.7 * 0.8)
+    assert out["poster"]["width"] == 720 and out["poster"]["layout"]["xaxis"]["ticklen"] == pytest.approx(7.2)
+
+    assert out["iend"] == 0xAE426082  # the CRC-32 of "IEND", as in every PNG
+
+    def chunks(blob: bytes) -> list[tuple[bytes, bytes, bytes]]:
+        assert blob[:8] == b"\x89PNG\r\n\x1a\n"
+        pos, found = 8, []
+        while pos < len(blob):
+            (length,) = struct.unpack(">I", blob[pos : pos + 4])
+            kind, data = blob[pos + 4 : pos + 8], blob[pos + 8 : pos + 8 + length]
+            (crc,) = struct.unpack(">I", blob[pos + 8 + length : pos + 12 + length])
+            assert crc == zlib.crc32(kind + data)  # every chunk's CRC is right
+            found.append((kind, data, blob[pos : pos + 12 + length]))
+            pos += 12 + length
+        return found
+
+    for dpi, ppm in (("png", 11811), ("png600", 23622)):
+        found = chunks(bytes(out[dpi]))
+        assert [c[0] for c in found] == [b"IHDR", b"pHYs", b"tEXt", b"IEND"]  # one, after IHDR
+        assert struct.unpack(">IIB", found[1][1]) == (ppm, ppm, 1)
+        assert [found[i][2] for i in (0, 2, 3)] == [ihdr, text, iend]  # the other chunks as they were
+
+
 def test_front_end_draws_a_running_median_over_the_light_curves() -> None:
     """The Light curves panel has the toggle; the night and the combined plot draw the median
     (the latter per night) through one helper."""

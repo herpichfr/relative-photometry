@@ -432,6 +432,34 @@
       <span id="lc-ratios-note" class="note"></span>
       <span id="lc-advisory-note" class="note advisory-note"></span>
     </div>
+    <div id="figure-export-controls" class="button-row">
+      <label>Figure
+        <select id="export-size-select"
+                title="physical width and font size of the exported figure; 1 pt = 1/72 in">
+          <option value="column">single column (3.5 in, 8 pt)</option>
+          <option value="page" selected>page width (7 in, 10 pt)</option>
+          <option value="poster">poster / slide (10 in, 16 pt)</option>
+        </select>
+      </label>
+      <select id="export-format-select"
+              title="a PNG carries its resolution, so Word, PowerPoint and LaTeX place it at its physical size; SVG is vector">
+        <option value="png300" selected>PNG, 300 dpi</option>
+        <option value="png600">PNG, 600 dpi</option>
+        <option value="svg">SVG (vector)</option>
+      </select>
+      <label title="the legend above the plot; the comparison stars of the comparison plot are one entry">
+        <input type="checkbox" id="export-legend-check" checked>
+        legend
+      </label>
+      <label title="the object and the night as a title above the plot">
+        <input type="checkbox" id="export-title-check">
+        title
+      </label>
+      <button type="button" id="btn-export-lc" disabled>Download light curve</button>
+      <button type="button" id="btn-export-reference" disabled>Download reference</button>
+      <button type="button" id="btn-export-comparison" disabled>Download comparison</button>
+      <span id="export-note" class="note"></span>
+    </div>
     <div id="plot-lightcurve" class="plot"></div>
 
     <div id="tile-lc-controls" class="button-row" hidden>

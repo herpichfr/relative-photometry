@@ -1448,6 +1448,7 @@ async function loadObject(objId) {
   state.lcView = null;
   state.tileView = null;
   state.phase = null;
+  refreshExportButtons();
   // the phase diagram is for a variable or any object that has a period (PERIOD, or a guided one)
   const hasGuided = (data.period_estimates || []).some(
     (e) => e.method === "LS-guided" && e.period !== null && e.period !== undefined
@@ -1958,6 +1959,7 @@ function plotNightLc(nightId, lc) {
   Plotly.newPlot("plot-lightcurve", traces, layout, nightPlotConfig(xRange));
   attachLightcurveEvents();
   applyTimeMarker("plot-lightcurve");
+  refreshExportButtons();
 }
 
 async function loadCombinedLc() {
@@ -2056,6 +2058,7 @@ function plotCombinedLc(lc) {
   Plotly.newPlot("plot-lightcurve", traces, layout, { responsive: true });
   applyTimeMarker("plot-lightcurve");
   attachLightcurveEvents();
+  refreshExportButtons();
 }
 
 // --------------------------------------------------------------------------
@@ -2150,6 +2153,7 @@ function plotReferenceLc(p) {
   // Load members on toggle
   const membersSummary = $("reference-members-summary");
   membersSummary.textContent = `Reference members (${p.n_ref})`;
+  refreshExportButtons();
 }
 
 async function loadComparisonLc() {
@@ -2208,6 +2212,7 @@ function plotComparisonLc(p) {
       line: { color: "rgba(90,90,90,0.35)", width: 1 },
       marker: { size: 3 },
       name: m.name || `star ${m.star_id}`,
+      meta: { exportGroup: "comparison stars" },
       customdata: [m.obj_id],
       hovertemplate: `<b>${m.name || `star ${m.star_id}`}</b><br>mag ${(m.mag_app || m.mag || "").toFixed(2)}<br>weight ${(m.weight || 0).toFixed(4)}<br>rms ${(m.rms || "").toFixed(4)}<extra></extra>`,
     });
@@ -2229,6 +2234,7 @@ function plotComparisonLc(p) {
         x: clipped_x, y: clipped_y, type: "scatter", mode: "markers",
         marker: { symbol: "x", size: 8, color: "red" },
         name: `${m.name || `star ${m.star_id}`} clipped`,
+        meta: { exportGroup: "3σ-clipped points" },
         hoverinfo: "skip",
       });
     }
@@ -2284,6 +2290,283 @@ function plotComparisonLc(p) {
   const target_weight = p.target && p.target.weight ? p.target.weight.toFixed(4) : "N/A";
   const clipped_text = p.members.some(m => m.clipped_frames && m.clipped_frames.length) ? "; clipped = 3σ-rejected frames" : "";
   $("tile-lc-note").textContent = `${p.n_members} members (showing ${p.n_shown} by ${p.order}); target ${is_member} a member (weight ${target_weight}); before decorrelation${clipped_text}`;
+  refreshExportButtons();
+}
+
+// ---------------------------------------------------------------------
+// Publication-grade figure download of the light curve, reference and comparison plots
+// ---------------------------------------------------------------------
+
+// Physical size and font size of a downloaded figure. One layout px is one pt (1/72 in), so a
+// widthIn of 7 is a 504 px wide figure and a font of 10 is 10 px text.
+const EXPORT_PRESETS = {
+  column: { widthIn: 3.5, heightIn: 2.6, font: 8 },
+  page: { widthIn: 7.0, heightIn: 4.2, font: 10 },
+  poster: { widthIn: 10.0, heightIn: 6.0, font: 16 },
+};
+
+// Image formats: Plotly's format and the resolution a PNG is tagged with (a raster is `dpi / 72`
+// times the layout size; SVG is vector).
+const EXPORT_FORMATS = {
+  png300: { format: "png", dpi: 300 },
+  png600: { format: "png", dpi: 600 },
+  svg: { format: "svg", dpi: 72 },
+};
+
+// The plot `data` and `layout` re-styled for print: returns {data, layout, width, height} and leaves
+// both inputs untouched (a JSON deep copy is styled). `opts`: widthIn, heightIn, font (pt), legend
+// (bool) and title (string, "" = none). Sizes scale with the font f: markers by 0.7 f / 10, lines
+// by 0.8 f / 10; the axes get black frames with inside ticks (major and minor), no grid, and the
+// space their labels need (automargin). Traces hidden through the legend are left out, and the
+// traces that carry `meta.exportGroup` (the hundreds of comparison stars) are one legend entry.
+// The current ranges, the unit and the toggles are the plot's own, so what is shown is exported.
+function publicationFigure(data, layout, opts) {
+  const f = opts.font;
+  const k = f / 10;
+  const ms = 0.7 * k; // marker scale
+  const ls = 0.8 * k; // line scale
+  const lw = Math.max(0.5, 0.08 * f); // axis line width
+  const num = (v, dflt) => (typeof v === "number" ? v : dflt);
+  const fig = JSON.parse(JSON.stringify({ data, layout }));
+  const lay = fig.layout;
+
+  fig.data = fig.data.filter((tr) => tr.visible !== "legendonly" && tr.visible !== false);
+  const seen = new Set();
+  for (const tr of fig.data) {
+    const mk = tr.marker;
+    if (mk) {
+      if (typeof mk.size === "number") mk.size = Math.max(1, mk.size * ms);
+      else if (Array.isArray(mk.size)) mk.size = mk.size.map((s) => (typeof s === "number" ? Math.max(1, s * ms) : s));
+      if (mk.line && typeof mk.line.width === "number") mk.line.width *= ls;
+    }
+    if ((typeof tr.mode === "string" && tr.mode.includes("lines")) || (tr.fill && tr.fill !== "none")) {
+      tr.line = tr.line || {};
+      tr.line.width = Math.max(0.4, num(tr.line.width, 2) * ls);
+    }
+    for (const key of ["error_y", "error_x"]) {
+      const eb = tr[key];
+      if (eb) {
+        eb.thickness = Math.max(0.4, num(eb.thickness, 2) * ls * 0.5);
+        eb.width = num(eb.width, 4) * ms * 0.5; // caps; 0 stays 0
+      }
+    }
+    if (tr.meta && typeof tr.meta.exportGroup === "string") {
+      const group = tr.meta.exportGroup;
+      tr.name = group;
+      tr.legendgroup = `export-${group}`;
+      tr.showlegend = !seen.has(group);
+      seen.add(group);
+    }
+  }
+
+  delete lay.selections;
+  delete lay.template;
+  const width = Math.round(opts.widthIn * 72);
+  const height = Math.round(opts.heightIn * 72 * (lay.yaxis2 ? 1.3 : 1));
+  lay.autosize = false;
+  lay.width = width;
+  lay.height = height;
+  lay.dragmode = false;
+  lay.hovermode = false;
+  lay.paper_bgcolor = "white";
+  lay.plot_bgcolor = "white";
+  lay.font = { family: "Helvetica, Arial, sans-serif", size: f, color: "black" };
+  lay.margin = { l: 0.5 * f, r: 0.8 * f, t: 0.8 * f, b: 0.5 * f, pad: 0 }; // the title and the legend add their own room
+
+  if (lay.shapes) {
+    lay.shapes = lay.shapes.filter((s) => s.name !== "time-marker");
+    for (const s of lay.shapes) {
+      s.line = s.line || {};
+      s.line.width = num(s.line.width, 2) * ls;
+    }
+  }
+  for (const a of lay.annotations || []) {
+    a.font = { size: 0.8 * f, color: "black" };
+    // a label above the plot area (the transit's T14) would meet the legend there: put it just inside
+    if (a.yref === "paper" && a.y >= 1) {
+      a.yanchor = "top";
+      a.yshift = -0.2 * f;
+    }
+  }
+
+  if (opts.title) {
+    // yref "container" + automargin: the margin grows so the title clears the legend and the plot
+    lay.title = {
+      text: opts.title, x: 0, xref: "paper", xanchor: "left", y: 1, yref: "container", yanchor: "top",
+      automargin: true, font: { size: 1.1 * f },
+    };
+  } else {
+    delete lay.title;
+  }
+
+  for (const key of Object.keys(lay).filter((name) => /^[xy]axis\d*$/.test(name))) {
+    const ax = lay[key];
+    const fs = /^[xy]axis$/.test(key) ? f : 0.85 * f; // the residual panel's axes are smaller
+    Object.assign(ax, {
+      showline: true, linecolor: "black", linewidth: lw, mirror: "ticks",
+      ticks: "inside", ticklen: 0.45 * f, tickwidth: lw, tickcolor: "black",
+      minor: { ticks: "inside", ticklen: 0.25 * f, tickwidth: 0.8 * lw, tickcolor: "black", showgrid: false },
+      showgrid: false, automargin: true, tickfont: { size: fs, color: "black" },
+    });
+    if (ax.title) {
+      const title = typeof ax.title === "string" ? { text: ax.title } : ax.title;
+      if (title.text === "BJD_TDB - 2460000") title.text = "BJD<sub>TDB</sub> − 2460000";
+      ax.title = { ...title, font: { size: fs, color: "black" }, standoff: 0.4 * f };
+    }
+    if (ax.zeroline === true) {
+      ax.zerolinecolor = "rgba(0,0,0,0.45)";
+      ax.zerolinewidth = 0.8 * lw;
+    } else {
+      ax.zeroline = false;
+    }
+  }
+
+  if (opts.legend) {
+    lay.legend = {
+      orientation: "h", x: 0, xanchor: "left", y: 1.02, yanchor: "bottom",
+      font: { size: 0.8 * f }, bgcolor: "rgba(0,0,0,0)", borderwidth: 0,
+    };
+  } else {
+    lay.showlegend = false;
+  }
+  return { data: fig.data, layout: lay, width, height };
+}
+
+// CRC-32 (IEEE 802.3, the checksum of a PNG chunk) of a Uint8Array, as an unsigned integer.
+function crc32(bytes) {
+  if (!crc32.table) {
+    crc32.table = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let bit = 0; bit < 8; bit++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crc32.table[n] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) crc = crc32.table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+// A copy of the PNG `bytes` (Uint8Array) that says it is `dpi`: any pHYs chunk (pixels per metre, unit
+// byte 1 = metre) is dropped and a new one is put right after IHDR, so Word, PowerPoint and LaTeX
+// place the image at its physical size. A chunk is length, type, data and the CRC of type + data.
+function pngWithDpi(bytes, dpi) {
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (bytes.length < 8 || signature.some((b, i) => bytes[i] !== b)) throw new Error("not a PNG");
+  const ppm = Math.round(dpi / 0.0254);
+  const phys = new Uint8Array(21);
+  const pdv = new DataView(phys.buffer);
+  pdv.setUint32(0, 9);
+  phys.set([0x70, 0x48, 0x59, 0x73], 4); // "pHYs"
+  pdv.setUint32(8, ppm);
+  pdv.setUint32(12, ppm);
+  phys[16] = 1;
+  pdv.setUint32(17, crc32(phys.subarray(4, 17)));
+  const src = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const parts = [bytes.subarray(0, 8)];
+  let inserted = false;
+  let pos = 8;
+  while (pos + 12 <= bytes.length) {
+    const end = pos + 12 + src.getUint32(pos);
+    const type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+    if (type !== "pHYs") parts.push(bytes.subarray(pos, end));
+    if (type === "IHDR") {
+      parts.push(phys);
+      inserted = true;
+    }
+    pos = end;
+  }
+  if (!inserted) throw new Error("PNG without an IHDR chunk");
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+// The object name and the night a plot shows: the light curve's night (null label = the combined
+// curve, all nights), else the night the reference / comparison plots were drawn for.
+function exportSubject(kind) {
+  const obj = state.currentObject.object;
+  let nightId = null;
+  if (kind === "lc") nightId = state.lcView && state.lcView.kind === "night" ? state.lcView.nightId : null;
+  else nightId = state.tileView ? state.tileView.nightId : null;
+  const night = nightId === null ? undefined : state.currentObject.nights.find((n) => n.night_id === nightId);
+  return { name: obj.name || `object ${obj.obj_id}`, label: night ? nightLabel(night) : null };
+}
+
+// The title of a downloaded figure; `kind` is "lc", "reference" or "comparison".
+function exportFigureTitle(kind) {
+  const { name, label } = exportSubject(kind);
+  if (kind === "lc") return label ? `${name}, ${label}` : `${name}, all nights (combined)`;
+  return label ? `${name}: ${kind} stars, ${label}` : `${name}: ${kind} stars`;
+}
+
+// The file name (without extension) of a downloaded figure: object, night and kind, safe characters only.
+function exportFileStem(kind) {
+  const { name, label } = exportSubject(kind);
+  return `${name}_${label || "combined"}_${kind}`
+    .replace(/[^A-Za-z0-9._+-]+/g, "_")
+    .replace(/_{2,}/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+// Download the plot in `divId` as a publication-grade image (size, format, legend and title from the
+// "Figure" row): re-styled by publicationFigure, drawn by Plotly.toImage at the preset's layout size
+// times dpi / 72, a PNG tagged with its dpi. toImage answers a data URL: base64 for a PNG, the
+// percent-encoded text for an SVG.
+async function exportFigure(divId, kind) {
+  const gd = $(divId);
+  if (!gd || gd.hidden || !gd.data || gd.data.length === 0) return;
+  const preset = EXPORT_PRESETS[$("export-size-select").value];
+  const fmt = EXPORT_FORMATS[$("export-format-select").value];
+  try {
+    $("export-note").textContent = "rendering…";
+    const fig = publicationFigure(gd.data, gd.layout, {
+      ...preset,
+      legend: $("export-legend-check").checked,
+      title: $("export-title-check").checked ? exportFigureTitle(kind) : "",
+    });
+    const scale = fmt.format === "svg" ? 1 : fmt.dpi / 72;
+    const url = await Plotly.toImage({ data: fig.data, layout: fig.layout },
+      { format: fmt.format, width: fig.width, height: fig.height, scale });
+    const payload = url.slice(url.indexOf(",") + 1);
+    let blob;
+    if (fmt.format === "svg") {
+      blob = new Blob([decodeURIComponent(payload)], { type: "image/svg+xml" });
+    } else {
+      const bytes = Uint8Array.from(atob(payload), (c) => c.charCodeAt(0));
+      blob = new Blob([pngWithDpi(bytes, fmt.dpi)], { type: "image/png" });
+    }
+    const fileName = `${exportFileStem(kind)}.${fmt.format}`;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000); // not at once: some browsers still read it
+    const inches = `${Number((fig.width / 72).toFixed(2))} × ${Number((fig.height / 72).toFixed(2))} in`;
+    $("export-note").textContent = fmt.format === "svg"
+      ? `saved ${fileName} (${inches})`
+      : `saved ${fileName} (${Math.round(fig.width * scale)} × ${Math.round(fig.height * scale)} px, ${fmt.dpi} dpi, ${inches})`;
+  } catch (err) {
+    $("export-note").textContent = `export failed: ${err && err.message ? err.message : err}`;
+  }
+}
+
+// The download buttons are enabled for the plots that are drawn (the reference and comparison ones
+// also need to be shown).
+function refreshExportButtons() {
+  const drawn = (id) => {
+    const gd = $(id);
+    return !!gd && !gd.hidden && !!gd.data && gd.data.length > 0;
+  };
+  $("btn-export-lc").disabled = !drawn("plot-lightcurve");
+  $("btn-export-reference").disabled = !drawn("plot-reference");
+  $("btn-export-comparison").disabled = !drawn("plot-comparison");
 }
 
 // The dashed time marker a click on the light curve sets, drawn at the same time on the light
@@ -3646,6 +3929,9 @@ function init() {
   // Tile light curve handlers
   $("btn-reference-lc").addEventListener("click", loadReferenceLc);
   $("btn-comparison-lc").addEventListener("click", loadComparisonLc);
+  $("btn-export-lc").addEventListener("click", () => exportFigure("plot-lightcurve", "lc"));
+  $("btn-export-reference").addEventListener("click", () => exportFigure("plot-reference", "reference"));
+  $("btn-export-comparison").addEventListener("click", () => exportFigure("plot-comparison", "comparison"));
   $("comparison-limit-select").addEventListener("change", loadComparisonLc);
   $("comparison-order-select").addEventListener("change", loadComparisonLc);
   $("reference-members-details").addEventListener("toggle", async (ev) => {
