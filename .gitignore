@@ -14,3 +14,9 @@ HANDOFF*
 handoff*
 PLAN*
 plan*
+
+# Run logs, job state and console output left by processing / test scripts
+*.log
+*.out
+*.state
+tests/reports/**/logs/

@@ -1,0 +1,9 @@
+set13 ['PRIMARY', 'VAR', 'WEIGHT'] nan 0 le0 2 rows (np.int64(7796), np.int64(7797)) cols (np.int64(804), np.int64(804)) w0 18549 w0&bad 2
+  top cols [(np.int64(804), np.int64(2))]
+set22 ['PRIMARY', 'VAR', 'WEIGHT'] nan 0 le0 1 rows (np.int64(7797), np.int64(7797)) cols (np.int64(804), np.int64(804)) w0 13163 w0&bad 1
+  top cols [(np.int64(804), np.int64(1))]
+set21 ['PRIMARY', 'VAR', 'WEIGHT'] nan 0 le0 1 rows (np.int64(7797), np.int64(7797)) cols (np.int64(804), np.int64(804)) w0 24120 w0&bad 0
+  top cols [(np.int64(804), np.int64(1))]
+setG ['PRIMARY', 'VAR', 'WEIGHT'] nan 0 le0 9 rows (np.int64(2647), np.int64(7798)) cols (np.int64(802), np.int64(7916)) w0 37525 w0&bad 7
+  top cols [(np.int64(802), np.int64(2)), (np.int64(803), np.int64(2)), (np.int64(804), np.int64(2)), (np.int64(806), np.int64(1)), (np.int64(6574), np.int64(1)), (np.int64(7916), np.int64(1))]
+20251224 ['PRIMARY', 'VAR', 'WEIGHT'] nan 0 le0 0 rows None cols None w0 0 w0&bad 0
