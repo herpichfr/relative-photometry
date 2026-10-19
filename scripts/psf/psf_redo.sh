@@ -26,7 +26,7 @@ REPO=/home/herpich/Dropbox/relative-photometry
 CODE=$(dirname "$(readlink -f "$0")")          # = $REPO/scripts/psf
 case $TEL in
   T80S)   NP=13; STEP1=7;  STEM=night_lc;    REFARGS="--no-variables"; LCARGS="--no-variables"; SEARCHARGS="" ;;  # STEM must be night_lc: relphot multinight hard-codes lc/night_lc.npz
-  ROBO43) NP=12; STEP1=50; STEM=wasp145_psf; REFARGS="--aper 0";       LCARGS="";               SEARCHARGS="--snr-threshold 5.5" ;;
+  ROBO43) NP=12; STEP1=50; STEM=wasp145_psf; REFARGS="--aper 0";       LCARGS="";               SEARCHARGS="" ;;
   *) echo "unknown telescope $TEL (T80S or ROBO43)" >&2; exit 2 ;;
 esac
 case $MODE in

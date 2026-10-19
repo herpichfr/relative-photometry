@@ -192,9 +192,9 @@ def test_flat_neighbour_is_not_flagged() -> None:
 
 
 def test_dim_neighbour_below_the_candidate_threshold_is_still_found() -> None:
-    # 0.4 % dip on the neighbour: well under snr_threshold in its own search, obvious at the
+    # 0.3 % dip on the neighbour: under snr_threshold in its own search, obvious at the
     # source's known window
-    transit, shared, _ = _run(_pair_night(victim_depth=0.004, sep_arcsec=4.0))
+    transit, shared, _ = _run(_pair_night(victim_depth=0.003, sep_arcsec=4.0))
     assert transit.candidate[SOURCE] and not transit.candidate[VICTIM]
     assert transit.flags[SOURCE] & FLAG_NEIGHBOUR_SHARED_EVENT
     assert shared.partner[SOURCE] == VICTIM and shared.dip_sigma[SOURCE] >= 3.0

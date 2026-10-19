@@ -58,9 +58,8 @@ in `psf_work/pos_offsets.csv`; `DX_REFINE` / `DY_REFINE` of the catalogues hold 
 | light-curve stem | `night_lc` (relphot multinight hard-codes `lc/night_lc.npz`) | `wasp145_psf` |
 | `relphot reference` | `--no-variables` | `--aper 0` |
 | `relphot lightcurves` | `--no-variables` | (none) |
-| `relphot search` | (none) | `--snr-threshold 5.5` |
 
-All other relphot steps: `ingest --photometry forced`, `lightcurves` with plots, `clip_lc.py <dir> <stem> 4.0 15`, `search --no-plot`.
+All other relphot steps: `ingest --photometry forced`, `lightcurves` with plots, `clip_lc.py <dir> <stem> 4.0 15`, `search --no-plot` (transit SNR cut 5.0, the `settings.search.snr_threshold` default, on both telescopes).
 
 ## `frame_fail` frames are not given to relphot
 
