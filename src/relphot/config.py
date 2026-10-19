@@ -818,10 +818,11 @@ class SearchSettings:
     min_box_coverage: float = 0.5
     #: Degree of the polynomial-in-time nuisance term (in addition to the CBVs).
     poly_degree: int = 2
-    #: Transit-candidate SNR cut, the same for T80S and ROBO43 (set 2026-10-19). On ROBO43
-    #: 20250911 (516 stars, 3.1 h) the best-event SNR of stars without a real signal peaked
-    #: at 4.9 (p99 4.7), so 5.0 sits just above that noise peak.
-    snr_threshold: float = 5.0
+    #: Transit-candidate SNR cut, used for T80S (5.5 since 2026-10-19; 5.0 gave ~5x more
+    #: events with little gain). ROBO43 runs with ``--snr-threshold 5.0`` (scripts/psf): on
+    #: ROBO43 20250911 (516 stars, 3.1 h) the best-event SNR of stars without a real signal
+    #: peaked at 4.9 (p99 4.7).
+    snr_threshold: float = 5.5
     #: SNR floor for a star's own best event to count toward another star's
     #: coincidence count.
     coincidence_snr_threshold: float = 5.0

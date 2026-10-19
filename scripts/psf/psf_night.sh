@@ -14,7 +14,7 @@ REPO=/home/herpich/Dropbox/relative-photometry
 CODE=$(dirname "$(readlink -f "$0")")          # = $REPO/scripts/psf
 case $TEL in
   T80S)   NP=${PSF_NP:-13}; STEP1=7;  STEM=night_lc;    REFARGS="--no-variables"; LCARGS="--no-variables"; SEARCHARGS="" ;;  # STEM must be night_lc: relphot multinight hard-codes lc/night_lc.npz
-  ROBO43) NP=${PSF_NP:-12}; STEP1=50; STEM=${PSF_STEM:-wasp145_psf}; REFARGS="--aper 0";       LCARGS="";               SEARCHARGS="" ;;  # PSF_STEM env overrides the light-curve stem (target name) for ROBO43 nights
+  ROBO43) NP=${PSF_NP:-12}; STEP1=50; STEM=${PSF_STEM:-wasp145_psf}; REFARGS="--aper 0";       LCARGS="";               SEARCHARGS="--snr-threshold 5.0" ;;  # PSF_STEM env overrides the light-curve stem (target name) for ROBO43 nights
   *) echo "unknown telescope $TEL (T80S or ROBO43)" >&2; exit 2 ;;
 esac
 # PSF_NP env overrides the number of PSF fit/finalize processes (default 13 T80S, 12 ROBO43), e.g. PSF_NP=7 to use half the machine
