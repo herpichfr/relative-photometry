@@ -1,8 +1,9 @@
 # ROBO43 at T80S cadence: what 90 s + 30 s sampling does to the two known transits (2026-10-17)
 
-Plan: `PLAN_CADENCE_TEST.md`. Scripts: `scripts/cadence/` (branch `cadence-test`). Staging (kept):
-`/ssdsto1/data/tmp/test_cadence/`. Scratch DBs (kept): `relphot_cadence_ref`, `relphot_cadence_c90`. Figures, metrics CSVs,
-block lists and logs: `tests/reports/cadence_test/`.
+Plan: `PLAN_CADENCE_TEST.md`. Scripts: `scripts/cadence/` (merged into main 2026-10-19). Staging
+`/ssdsto1/data/tmp/test_cadence/` was deleted on 2026-10-19; `scripts/cadence/run_all.sh` rebuilds it. Scratch DBs (kept):
+`relphot_cadence_ref`, `relphot_cadence_c90`. Figures, metrics CSVs and block lists: `tests/reports/cadence_test/`. The
+run logs sit next to them but are not in git (`*.log` is ignored).
 
 ## Method
 
