@@ -126,7 +126,10 @@ FLAG_PARTIAL = 1 << 8
 #: Informational only: the star is also a variability candidate or a known
 #: variable of a disqualifying type. A planet host can be variable too, so this
 #: never rejects or demotes an event (not in ``HARD_REJECT_FLAGS``, ignored by
-#: :func:`tier_for_flags`); it is set by :func:`flag_on_variable`.
+#: :func:`tier_for_flags`); it is set by :func:`flag_on_variable`. The one rejection comes
+#: later, at the DB stage: ``relphot db analyze`` auto-rejects (KNOWN_VARIABLE,
+#: :mod:`relphot.db.coincidence`) the events of a catalogued variable on the T80S nights
+#: (``db.auto_known_var_telescopes``), not a planet host's or a long-period variable's.
 FLAG_ON_VARIABLE = 1 << 9
 # "R90" false-positive screen (:mod:`relphot.transit_r90`, thresholds in
 # :class:`~relphot.config.SearchSettings`), one bit per failed criterion group. On 1622
@@ -226,7 +229,9 @@ def flag_on_variable(
     ``flags`` is a ``(n_stars,)`` integer vetting bitmask, ``candidate`` the
     transit candidate mask and ``variable_candidate`` the final variability
     call (search-detected, TOO_DEEP-routed, or a known disqualifying
-    variable). Candidacy is untouched: a variable star can host a transit.
+    variable). Candidacy is untouched: a variable star can host a transit. The T80S
+    exception (a known variable's events are auto-rejected) is applied at the DB analyze
+    stage, :func:`relphot.db.coincidence.known_variable_reasons`, not here.
     """
     flags[np.asarray(candidate, dtype=bool) & np.asarray(variable_candidate, dtype=bool)] |= (
         FLAG_ON_VARIABLE

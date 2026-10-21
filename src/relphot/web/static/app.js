@@ -452,7 +452,8 @@ function renderDetections(rows) {
 
 // A REJECTED event is no evidence; a CONFIRMED one is evidence that no longer awaits review.
 // The select is the person's verdict; an event an automatic rule rejected (too many similar events
-// on its night, an edge outlier, no dip, no baseline, a PSF systematic, a dip in a data gap;
+// on its night, an edge outlier, no dip, no baseline, a PSF systematic, a dip in a data gap, a
+// known variable on a T80S night;
 // every rule that fired is named in the
 // reason) is shown as "REJECTED (auto)" with the reason, and only a person's CONFIRMED overrides
 // that.
@@ -507,7 +508,7 @@ function supersededNote(det) {
 }
 
 // The automatic verdict on an event (coincidence, edge outlier, no dip, no baseline, PSF
-// systematic, dip in data gap), under its
+// systematic, dip in data gap, known variable), under its
 // status (`skipText`: the status above already says "REJECTED (auto)").
 function appendAutoRejection(wrap, det, skipText) {
   if (det.auto_status === "REJECTED") {
@@ -3028,7 +3029,7 @@ async function applySimilarReview() {
   if (status === "CONFIRMED" && autoRejected > 0 && !window.confirm(
     `${autoRejected} of the ${ticked.length} selected event(s) were rejected automatically`
     + " (see their reasons: too many similar events, edge outlier, no dip, no baseline,"
-    + " PSF systematic, dip in data gap)."
+    + " PSF systematic, dip in data gap, known variable (T80S))."
     + " CONFIRM them anyway?"
   )) return;
   const detId = s.detId;

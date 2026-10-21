@@ -1,13 +1,15 @@
 """Automatic verdicts on one night's transit events (``relphot db analyze``).
 
-Four kinds of rule write ``detection.auto_status = 'REJECTED'`` and ``auto_reason`` in ONE
+Five kinds of rule write ``detection.auto_status = 'REJECTED'`` and ``auto_reason`` in ONE
 per-night pass, :func:`update_auto_verdicts`, which unions the reasons of every rule that fires:
 the cross-candidate (coincidence) veto below, the shape rules of :func:`shape_reasons`
 (``EDGE_OUTLIER``, ``NO_DIP``, ``NO_BASELINE``, read from the ``transit_shape`` row), the
 period rule of :func:`variability_reasons` (``VARIABILITY``, read from the object's period and
 light curves) and the light-curve rules of :mod:`relphot.db.lc_rules` (``PSF_SYSTEMATIC``: the
 light curve follows the per-frame PSF width; ``DATA_GAP``: a dip not observed on one side of a gap
-in the night's data). A person's ``status`` always wins
+in the night's data) and the catalogue rule of :func:`known_variable_reasons`
+(``KNOWN_VARIABLE``: a known variable on the nights of a telescope of
+``db.auto_known_var_telescopes``, T80S by default). A person's ``status`` always wins
 (:func:`relphot.web.app._effective_status`).
 
 The coincidence veto, see docs/DB_PLAN.md ("Coincident events"). One planet cannot transit two
@@ -74,6 +76,25 @@ behaviour for a catalogue period are the same for every star.
 ``PSF_SYSTEMATIC`` and ``DATA_GAP`` are described in :mod:`relphot.db.lc_rules`; like
 ``VARIABILITY`` they read the database but never write it, skip the vetted events, and are
 counted in the report.
+
+``KNOWN_VARIABLE`` (:func:`known_variable_reasons`) rejects a search transit event of a star a
+literature catalogue lists as a variable, on the nights of the telescopes in
+``db.auto_known_var_telescopes`` (default ``("T80S",)``; empty switches the rule off): T80S cannot
+tell variability from VAR+EXOP apart, so its EXOP search ignores known variables, while the other
+telescopes keep the EXOP search on variables (user decision 2026-10-21). A known variable is a
+``catalog_match`` row of no planet catalogue (:data:`relphot.objflags.PLANET_CATALOGS`) with a token
+of its type disqualifying by :func:`relphot.catalogs.is_disqualifying_variable_type`
+(``search.disqualifying_variable_types``; weak classes such as ROT or SOLAR_LIKE do not count).
+Never judged: a known planet host (:func:`_is_planet_host`) and a star whose disqualifying tokens
+are all long-period-variable types (``db.auto_known_var_lpv_types``: LPV, Mira, semiregulars, slow
+irregulars; their variability is not significant in a night's window, so the EXOP search keeps
+them); a star that is also of another disqualifying type (an eclipsing binary) is rejected. The
+star's own variability detections and a person's VAR verdict do not count. The reason is
+``known variable (<telescope>): <name> <type>`` of the nearest such row. Like ``VARIABILITY`` it
+reads the database but never writes it, skips the vetted events and is counted in the report.
+Multinight ``recurrent`` events are left alone: they set only the VAR flag
+(:data:`relphot.objflags.NIGHT_VAR_KINDS`), never is_exop. ``relphot search`` is unchanged (such
+an event keeps the informational ON_VARIABLE flag only).
 """
 
 from __future__ import annotations
@@ -88,7 +109,8 @@ import numpy as np
 import psycopg
 from scipy.stats import binom
 
-from relphot.config import DbSettings
+from relphot.catalogs import is_disqualifying_variable_type
+from relphot.config import DbSettings, SearchSettings, Settings
 from relphot.db.lc_rules import data_gap_reasons, psf_systematic_reasons
 from relphot.dip_variability import VariabilityVerdict, variability_verdict
 from relphot.objflags import PLANET_CATALOGS
@@ -99,6 +121,7 @@ __all__ = [
     "CoincidenceReport",
     "CoincidenceResult",
     "coincidence",
+    "known_variable_reasons",
     "shape_reasons",
     "update_auto_verdicts",
     "update_coincidence",
@@ -270,6 +293,7 @@ class CoincidenceReport:
     n_variability: int = 0
     n_psf_systematic: int = 0
     n_data_gap: int = 0
+    n_known_variable: int = 0
     #: objects with an event whose automatic verdict (rejected or not) changed
     changed_obj_ids: list[int] = field(default_factory=list)
 
@@ -299,7 +323,7 @@ _INSERT_SQL = """
 #: the rules of the verdict pass, in the order their reasons are written
 _RULE_ORDER = (
     "COINCIDENCE", "EDGE_OUTLIER", "NO_DIP", "NO_BASELINE", "VARIABILITY", "PSF_SYSTEMATIC",
-    "DATA_GAP",
+    "DATA_GAP", "KNOWN_VARIABLE",
 )
 
 #: the search events of one night that ``VARIABILITY`` may judge (the detection's own tc and
@@ -544,6 +568,99 @@ def variability_reasons(
     return reasons
 
 
+#: the search transit events of one night that ``KNOWN_VARIABLE`` may judge
+_KNOWN_VARIABLE_EVENTS_SQL = """
+    SELECT det_id, obj_id FROM relphot.detection
+    WHERE night_id = %s AND kind = 'transit' AND origin = 'search'
+    ORDER BY det_id
+"""
+
+
+def _type_tokens(type_: str | None) -> list[str]:
+    """The upper-case tokens of a ``|`` / ``,``-separated catalogue type, a trailing ``:``
+    (VSX: uncertain type) removed."""
+    tokens = (tok.strip().rstrip(":").strip().upper() for tok in re.split(r"[|,]", type_ or ""))
+    return [tok for tok in tokens if tok]
+
+
+def _known_variable(
+    rows: Sequence[tuple], lpv_types: Collection[str], settings: Settings
+) -> tuple[str, str] | None:
+    """``(name, type)`` of the row that makes the star a known variable ``KNOWN_VARIABLE``
+    rejects, else ``None``.
+
+    ``rows`` are the object's ``catalog_match`` rows (as in :func:`_variability_period`). A known
+    planet host (:func:`_is_planet_host`) gives ``None`` and the rows of a planet catalogue are not
+    considered. A token of a row's type counts when it is disqualifying
+    (:func:`relphot.catalogs.is_disqualifying_variable_type`, ``settings.search``) and not one of
+    ``lpv_types`` (upper-case): a star whose disqualifying tokens are all long-period-variable
+    types gives ``None``. Otherwise the row nearest on the sky with such a token.
+    """
+    if _is_planet_host(rows):
+        return None
+    hits: list[tuple[float, str, str]] = []
+    for catalog, name, type_, _period, _period_err, sep in rows:
+        if catalog in PLANET_CATALOGS:
+            continue
+        if any(
+            tok not in lpv_types and is_disqualifying_variable_type(tok, settings)
+            for tok in _type_tokens(type_)
+        ):
+            hits.append((math.inf if sep is None else float(sep), name or catalog, type_))
+    if not hits:
+        return None
+    _sep, name, type_ = min(hits, key=lambda hit: hit[0])
+    return name, type_
+
+
+def known_variable_reasons(
+    cur: psycopg.Cursor,
+    night_id: int,
+    skip: Collection[int] = (),
+    settings: DbSettings | None = None,
+    search: SearchSettings | None = None,
+) -> dict[int, str]:
+    """The ``KNOWN_VARIABLE`` rule on one night: ``{det_id: reason}`` of the events it rejects.
+
+    Reads only. A night of a telescope not in ``settings.auto_known_var_telescopes`` (compared
+    upper-case; empty: the rule is off) gives ``{}``. Judges every search transit detection of the
+    night (not in ``skip``) of an object with a known-variable ``catalog_match`` row
+    (:func:`_known_variable`; ``search`` gives the disqualifying types, default
+    ``SearchSettings()``, ``settings.auto_known_var_lpv_types`` the long-period types that do not
+    count). The reason is ``known variable (<telescope>): <name> <type>``. One query for the
+    catalogue rows of all the night's eligible objects.
+    """
+    s = settings if settings is not None else DbSettings()
+    telescopes = {t.strip().upper() for t in s.auto_known_var_telescopes}
+    if not telescopes:
+        return {}
+    cur.execute("SELECT telescope FROM relphot.night WHERE night_id = %s", (night_id,))
+    row = cur.fetchone()
+    telescope = (row[0] or "").strip().upper() if row else ""
+    if telescope not in telescopes:
+        return {}
+    skip_ids = {int(i) for i in skip}
+    cur.execute(_KNOWN_VARIABLE_EVENTS_SQL, (night_id,))
+    events = [ev for ev in cur.fetchall() if ev[0] not in skip_ids]
+    if not events:
+        return {}
+    cur.execute(_CATALOG_SQL, ([int(o) for o in {ev[1] for ev in events}],))
+    rows: dict[int, list[tuple]] = {}
+    for obj_id, catalog, name, type_, period, period_err, sep in cur.fetchall():
+        rows.setdefault(obj_id, []).append((catalog, name, type_, period, period_err, sep))
+    full = Settings(search=search if search is not None else SearchSettings())
+    lpv_types = {t.strip().upper().rstrip(":") for t in s.auto_known_var_lpv_types}
+    known = {
+        obj_id: _known_variable(obj_rows, lpv_types, full) for obj_id, obj_rows in rows.items()
+    }
+    reasons: dict[int, str] = {}
+    for det_id, obj_id in events:
+        hit = known.get(obj_id)
+        if hit is not None:
+            reasons[det_id] = f"known variable ({telescope}): {hit[0]} {hit[1]}"
+    return reasons
+
+
 def shape_reasons(
     depth: float | None,
     converged: bool | None,
@@ -596,11 +713,13 @@ def update_auto_verdicts(
     night_ids: Sequence[int],
     settings: DbSettings | None = None,
     skip_det_ids: Collection[int] = (),
+    search: SearchSettings | None = None,
 ) -> CoincidenceReport:
     """Re-evaluate every night in ``night_ids`` from its stored transit shapes (module docstring).
 
     Per night: the ``transit_coincidence`` rows are deleted and inserted afresh and every rule
-    (coincidence, then :func:`shape_reasons`, then :func:`variability_reasons`) is evaluated; an
+    (coincidence, then :func:`shape_reasons`, :func:`variability_reasons`, the light-curve rules
+    of :mod:`relphot.db.lc_rules` and :func:`known_variable_reasons`) is evaluated; an
     event rejected by one or more rules gets ``auto_status = 'REJECTED'`` and ``auto_reason`` =
     the reasons of all the rules that fire, joined by ``"; "``. The verdict is computed from
     scratch from the stored shapes (and light curves) each time and only the rows whose
@@ -610,7 +729,8 @@ def update_auto_verdicts(
     verdict and coincidence row (module docstring). The whole night is judged, whichever objects
     were just analysed. Returns the report with ``changed_obj_ids`` (sorted): the objects that
     have an event whose automatic verdict (rejected or not) changed, whose flags the caller must
-    refresh. Does not commit.
+    refresh. ``search`` (default ``SearchSettings()``) gives the catalogue types that
+    ``KNOWN_VARIABLE`` calls disqualifying. Does not commit.
     """
     s = settings if settings is not None else DbSettings()
     report = CoincidenceReport()
@@ -690,6 +810,7 @@ def update_auto_verdicts(
             fired["VARIABILITY"] = variability_reasons(cur, night_id, skip, s)
             fired["PSF_SYSTEMATIC"] = psf_systematic_reasons(cur, night_id, skip, s)
             fired["DATA_GAP"] = data_gap_reasons(cur, night_id, skip, s)
+            fired["KNOWN_VARIABLE"] = known_variable_reasons(cur, night_id, skip, s, search)
 
             desired: dict[int, str] = {}
             for rule in _RULE_ORDER:
@@ -729,15 +850,17 @@ def update_auto_verdicts(
             report.n_variability += len(fired["VARIABILITY"])
             report.n_psf_systematic += len(fired["PSF_SYSTEMATIC"])
             report.n_data_gap += len(fired["DATA_GAP"])
+            report.n_known_variable += len(fired["KNOWN_VARIABLE"])
 
     report.changed_obj_ids = sorted(changed)
     logger.info(
         "auto verdicts: %d nights, %d events judged, %d auto-rejected (coincidence %d, "
         "edge outlier %d, no dip %d, no baseline %d, variability %d, PSF systematic %d, data gap "
-        "%d), %d objects changed",
+        "%d, known variable %d), %d objects changed",
         report.n_nights, report.n_events, report.n_rejected, report.n_coincidence,
         report.n_edge_outlier, report.n_no_dip, report.n_no_baseline, report.n_variability,
-        report.n_psf_systematic, report.n_data_gap, len(report.changed_obj_ids),
+        report.n_psf_systematic, report.n_data_gap, report.n_known_variable,
+        len(report.changed_obj_ids),
     )
     return report
 

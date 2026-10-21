@@ -44,10 +44,25 @@ def test_conn():
     conn.close()
 
 
+def _not_t80s(conn, night_ids: list[int]) -> list[int]:
+    """Move the nights to ROBO43: these tests are about ``VARIABILITY``, and on a T80S night the
+    ``EA`` catalogue rows of their stars would also fire ``KNOWN_VARIABLE``
+    (tests/test_db_known_variable_reject.py); the rule under test does not depend on the
+    telescope."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE relphot.night SET telescope = 'ROBO43' WHERE night_id = ANY(%s)", (night_ids,)
+        )
+    conn.commit()
+    return night_ids
+
+
 def _nights(conn, n: int = 5) -> list[int]:
     """``n`` nights (no frames: the coincidence rule has nothing to judge); the first is the one
     the event is on."""
-    return [_night(conn, f"2025010{k + 1}", frames=False) for k in range(n)]
+    return _not_t80s(
+        conn, [_night(conn, f"2025010{k + 1}", frames=False) for k in range(n)]
+    )
 
 
 def _catalog(conn, obj_id: int, catalog: str, name: str, type_: str | None = None,
@@ -391,7 +406,9 @@ WRONG = 0.77
 
 def _more_nights(conn, n: int = 5) -> list[int]:
     """``n`` further nights for a second star in the same test."""
-    return [_night(conn, f"2025012{k + 1}", frames=False) for k in range(n)]
+    return _not_t80s(
+        conn, [_night(conn, f"2025012{k + 1}", frames=False) for k in range(n)]
+    )
 
 
 def _judged(conn, nights, det) -> tuple[str | None, str | None]:

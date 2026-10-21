@@ -1047,7 +1047,10 @@ def _run_search(args: argparse.Namespace) -> int:
     # already lists as a known variable of a disqualifying type -- is also
     # listed as a variable, but it stays a transit candidate: a planet host can
     # be variable too, and a multi-planet system can show events of different
-    # depth. Its transit events only carry the informational ON_VARIABLE flag.
+    # depth. Its transit events only carry the informational ON_VARIABLE flag here;
+    # ``relphot db analyze`` then auto-rejects the events of a known variable on the
+    # nights of ``db.auto_known_var_telescopes`` (T80S; KNOWN_VARIABLE, not a planet
+    # host or a long-period variable). The search itself is unchanged.
     variable_candidate = variability_result.variable_candidate.copy()
     variable_class = list(variability_result.variable_class)
     too_deep = (transit_result.flags & FLAG_TOO_DEEP).astype(bool) & transit_result.searched
@@ -1795,6 +1798,7 @@ def _run_db_analyze(args: argparse.Namespace) -> int:
         f"no_dip={report.n_no_dip} no_baseline={report.n_no_baseline} "
         f"variability={report.n_variability} psf_systematic={report.n_psf_systematic} "
         f"data_gap={report.n_data_gap} "
+        f"known_variable={report.n_known_variable} "
         f"repeat_links={report.n_repeat_links} repeat_families={report.n_repeat_families} "
         f"coarsened={report.n_coarsened} elapsed={report.elapsed_s:.1f}s"
     )

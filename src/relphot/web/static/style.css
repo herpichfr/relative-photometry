@@ -345,7 +345,7 @@ tbody tr:nth-child(even) {
     font-weight: bold;
 }
 
-/* an event an automatic rule rejected (coincidence, edge outlier, no dip, no baseline); a person's status still applies */
+/* an event an automatic rule rejected (coincidence, edge outlier, no dip, no baseline, PSF systematic, data gap, known variable); a person's status still applies */
 .auto-reject {
     color: var(--error);
     font-size: 0.85em;

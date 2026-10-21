@@ -549,6 +549,21 @@ class DbSettings:
     auto_gap_cadences: float = 3.0
     auto_gap_min_minutes: float = 15.0
     auto_gap_min_side_epochs: int = 1
+    #: KNOWN_VARIABLE (:mod:`relphot.db.coincidence`): on the nights of these telescopes (upper-case
+    #: ``relphot.night.telescope``; empty: the rule is off) a search transit event of a star a
+    #: literature catalogue lists as a variable (a ``catalog_match`` row of no planet catalogue with
+    #: a type of ``search.disqualifying_variable_types``) is auto-rejected: T80S cannot tell
+    #: variability from VAR+EXOP apart, so its EXOP search ignores known variables, while the other
+    #: telescopes keep the EXOP search on variables (user decision 2026-10-21). A known planet host
+    #: is never rejected ...
+    auto_known_var_telescopes: tuple[str, ...] = ("T80S",)
+    #: ... nor is a star whose disqualifying catalogue types are all long-period-variable types (a
+    #: ``|``-separated token of the type, ``:`` stripped, equal to one of these): their variability
+    #: is not significant in a night's window, so the EXOP search keeps them. A star that is also of
+    #: another disqualifying type (e.g. an eclipsing binary) is still rejected.
+    auto_known_var_lpv_types: tuple[str, ...] = (
+        "LPV", "M", "SR", "SRA", "SRB", "SRC", "SRD", "SRS", "L", "LB", "LC",
+    )
     #: Repeated transit events of one object (``relphot db analyze``, :mod:`relphot.db.families`):
     #: two eligible events are linked when both the depth / T14 / ingress match probability and the
     #: probability of a common trapezoid (joint refit of their light curves) are at least this.
@@ -926,7 +941,12 @@ class SearchSettings:
     #: Catalogue variability-type substrings (case-insensitive, matched
     #: against each ``|``-separated token of the catalogue's own type
     #: string) that list a star as a variable. Its transit events stay
-    #: candidates and only carry the informational ON_VARIABLE flag.
+    #: candidates and only carry the informational ON_VARIABLE flag;
+    #: ``relphot search`` never drops them. The one exception is applied
+    #: later, at the ``relphot db analyze`` stage: on the nights of
+    #: ``db.auto_known_var_telescopes`` (T80S) the KNOWN_VARIABLE rule
+    #: auto-rejects the events of such a star (not a planet host's, not a
+    #: long-period variable's).
     #: A generic/weak automated classification (e.g. Gaia's own
     #: "SOLAR_LIKE" or "ROT") is deliberately absent -- low-amplitude
     #: rotational modulation does not preclude a real transiting planet,

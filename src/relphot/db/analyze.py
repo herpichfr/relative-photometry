@@ -34,7 +34,10 @@ For each object needing analysis, :func:`analyze` deletes its existing
   the period of a star a person confirmed as a variable; no period of a planet host is ever
   used) or whose light curve follows the per-frame PSF width (PSF_SYSTEMATIC, needs the night's
   ``psf/psf_faint_zp.csv``) or whose dip is not observed on one side of a gap in the night's data
-  (DATA_GAP; both in :mod:`relphot.db.lc_rules`) get ``detection.auto_status = 'REJECTED'`` and
+  (DATA_GAP; both in :mod:`relphot.db.lc_rules`) or, on the nights of a telescope of
+  ``db.auto_known_var_telescopes`` (T80S), whose star a catalogue lists as a variable of a
+  disqualifying type (KNOWN_VARIABLE; never a planet host or a long-period variable) get
+  ``detection.auto_status = 'REJECTED'`` and
   a reason naming every rule that fired (the person's ``status`` is never touched) and the
   objects whose automatic verdict changed are refreshed;
 - once the coincidence check is done, the repeated-event families of
@@ -153,6 +156,7 @@ class AnalyzeReport:
     n_variability: int = 0
     n_psf_systematic: int = 0
     n_data_gap: int = 0
+    n_known_variable: int = 0
     #: pairs of eligible transit events scored, and families of repeated events found
     n_repeat_links: int = 0
     n_repeat_families: int = 0
@@ -1845,7 +1849,7 @@ def analyze(
 
     n_coincidence_rejected = n_coincidence_nights = 0
     n_auto_rejected = n_edge_outlier = n_no_dip = n_no_baseline = n_variability = 0
-    n_psf_systematic = n_data_gap = 0
+    n_psf_systematic = n_data_gap = n_known_variable = 0
     try:
         night_ids = _coincidence_night_ids(conn, target_ids)
         if night_ids:
@@ -1853,7 +1857,9 @@ def analyze(
             if keep_vetted:
                 with conn.cursor() as cur:
                     skip = vetted_det_ids(cur, night_ids=night_ids)
-            verdict_report = update_auto_verdicts(conn, night_ids, db_settings, skip)
+            verdict_report = update_auto_verdicts(
+                conn, night_ids, db_settings, skip, settings.search
+            )
             n_coincidence_rejected = verdict_report.n_coincidence
             n_coincidence_nights = verdict_report.n_nights
             n_auto_rejected = verdict_report.n_rejected
@@ -1863,6 +1869,7 @@ def analyze(
             n_variability = verdict_report.n_variability
             n_psf_systematic = verdict_report.n_psf_systematic
             n_data_gap = verdict_report.n_data_gap
+            n_known_variable = verdict_report.n_known_variable
             if verdict_report.changed_obj_ids:
                 refresh_objects(
                     conn, verdict_report.changed_obj_ids,
@@ -1897,5 +1904,6 @@ def analyze(
         n_auto_rejected=n_auto_rejected, n_edge_outlier=n_edge_outlier, n_no_dip=n_no_dip,
         n_no_baseline=n_no_baseline, n_variability=n_variability,
         n_psf_systematic=n_psf_systematic, n_data_gap=n_data_gap,
+        n_known_variable=n_known_variable,
         n_repeat_links=n_repeat_links, n_repeat_families=n_repeat_families,
     )
