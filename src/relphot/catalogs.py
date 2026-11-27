@@ -453,17 +453,65 @@ def _gaia_chunks(ra_c: float, dec_c: float, radius_deg: float, chunk_deg: float 
     return out
 
 
+_GAIA_TAG = "gaia_neighbours"
+#: An interior box (wholly inside the cone) with fewer rows than this fraction of the median
+#: interior box is taken as a truncated mirror reply and re-queried.
+_GAIA_MIN_BOX_FRACTION = 0.1
+
+
+def _angular_sep_deg(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
+    v1 = unit_vectors(np.array([ra1]), np.array([dec1]))[0]
+    v2 = unit_vectors(np.array([ra2]), np.array([dec2]))[0]
+    return float(np.degrees(2.0 * np.arcsin(min(1.0, np.linalg.norm(v1 - v2) / 2.0))))
+
+
+def _superset_gaia_cache(
+    cache_dir: Path, ra_c: float, dec_c: float, radius_deg: float
+) -> Path | None:
+    """A cached Gaia cone (``gaia_neighbours_<ra>_<dec>_<r>.ecsv``) that contains the requested
+    cone, the one with the largest margin; ``None`` when there is none. The margin must exceed the
+    4-decimal rounding of the cache key (2e-4 deg)."""
+    best: tuple[float, Path] | None = None
+    prefix = _GAIA_TAG + "_"
+    for path in cache_dir.glob(prefix + "*.ecsv"):
+        try:
+            ra0, dec0, r0 = (float(v) for v in path.stem[len(prefix):].rsplit("_", 2))
+        except ValueError:
+            continue
+        margin = r0 - (_angular_sep_deg(ra_c, dec_c, ra0, dec0) + radius_deg)
+        if margin >= 2e-4 and (best is None or margin > best[0]):
+            best = (margin, path)
+    return None if best is None else best[1]
+
+
+def _cut_cone(table: Table, ra_c: float, dec_c: float, radius_deg: float) -> Table:
+    centre_vec = unit_vectors(np.array([ra_c]), np.array([dec_c]))[0]
+    vec = unit_vectors(np.asarray(table[_RA_COL]), np.asarray(table[_DEC_COL]))
+    chord = np.linalg.norm(vec - centre_vec, axis=1)
+    return table[chord <= 2.0 * np.sin(np.radians(radius_deg) / 2.0)]
+
+
 def fetch_gaia_neighbours(
     ra_c: float, dec_c: float, radius_deg: float, settings: Settings
 ) -> Table:
     """Gaia DR3 sources (``ra_deg``, ``dec_deg``, ``gaia_id``, ``gmag``) within ``radius_deg``.
 
     Queried from ``settings.search.gaia_catalog`` via VizieR. Cached under
-    ``settings.search.cache_dir``. Requires ``astroquery``.
+    ``settings.search.cache_dir``. Requires ``astroquery``. A cached cone that contains the
+    requested one is cut instead of querying VizieR; mirror replies that are empty or far below
+    the median box count are re-queried and never cached.
     """
     cache_dir = Path(settings.search.cache_dir).expanduser()
 
     def _fetch() -> Table:
+        superset = _superset_gaia_cache(cache_dir, ra_c, dec_c, radius_deg)
+        if superset is not None:
+            logger.info(
+                "Gaia neighbours: cut from the cached cone %s (no VizieR query)", superset.name
+            )
+            cached = Table.read(superset, format="ascii.ecsv")
+            return _cut_cone(cached, ra_c, dec_c, radius_deg)
+
         import time
 
         from astropy import units as u
@@ -478,9 +526,12 @@ def fetch_gaia_neighbours(
         def _query(centre, **geometry):
             for attempt in range(_GAIA_RETRIES):
                 try:
-                    return vizier.query_region(
+                    res = vizier.query_region(
                         centre, catalog=settings.search.gaia_catalog, **geometry
                     )
+                    if res is None or len(res) == 0 or len(res[0]) == 0:
+                        raise RuntimeError("empty Gaia VizieR reply")
+                    return res
                 except Exception:
                     if attempt == _GAIA_RETRIES - 1:
                         raise
@@ -496,14 +547,40 @@ def fetch_gaia_neighbours(
                 _query(SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg), radius=radius_deg * u.deg)
             ]
         else:
-            results = [
-                _query(
+            def _box_query(r, d, s):
+                return _query(
                     SkyCoord(ra=r * u.deg, dec=d * u.deg),
                     width=(s + 2 * _GAIA_PAD_DEG) * u.deg,
                     height=(s + 2 * _GAIA_PAD_DEG) * u.deg,
                 )
-                for r, d, s in _gaia_chunks(ra_c, dec_c, radius_deg)
+
+            boxes = _gaia_chunks(ra_c, dec_c, radius_deg)
+            results = [_box_query(r, d, s) for r, d, s in boxes]
+            counts = [len(res[0]) for res in results]
+            interior = [
+                i for i, (r, d, s) in enumerate(boxes)
+                if _angular_sep_deg(ra_c, dec_c, r, d) + s * np.sqrt(2.0) / 2.0 <= radius_deg
             ]
+            if len(interior) >= 3:
+                med = float(np.median([counts[i] for i in interior]))
+                threshold = _GAIA_MIN_BOX_FRACTION * med
+                for i in interior:
+                    for attempt in range(_GAIA_RETRIES):
+                        if counts[i] >= threshold:
+                            break
+                        logger.warning(
+                            "Gaia box %d returned %d rows (median %d): re-querying",
+                            i, counts[i], med,
+                        )
+                        if attempt:
+                            time.sleep(30.0 * attempt)
+                        results[i] = _box_query(*boxes[i])
+                        counts[i] = len(results[i][0])
+                    if counts[i] < threshold:
+                        raise RuntimeError(
+                            f"Gaia box {i} returned {counts[i]} rows, median interior box "
+                            f"{med:g}: truncated VizieR reply"
+                        )
         parts = [res[0] for res in results if res is not None and len(res) > 0]
         if not parts:
             # a Gaia field is never empty: raise so an empty reply is not cached
@@ -516,12 +593,9 @@ def fetch_gaia_neighbours(
         out["gmag"] = np.asarray(table["Gmag"], dtype=np.float64)
         _, first = np.unique(out["gaia_id"], return_index=True)  # boxes overlap at their edges
         out = out[np.sort(first)]
-        centre_vec = unit_vectors(np.array([ra_c]), np.array([dec_c]))[0]
-        vec = unit_vectors(np.asarray(out[_RA_COL]), np.asarray(out[_DEC_COL]))
-        chord = np.linalg.norm(vec - centre_vec, axis=1)
-        return out[chord <= 2.0 * np.sin(np.radians(radius_deg) / 2.0)]  # the original cone
+        return _cut_cone(out, ra_c, dec_c, radius_deg)  # the original cone
 
-    return _cached(cache_dir, "gaia_neighbours", ra_c, dec_c, radius_deg, _fetch)
+    return _cached(cache_dir, _GAIA_TAG, ra_c, dec_c, radius_deg, _fetch)
 
 
 class NeighbourDilutionResult:

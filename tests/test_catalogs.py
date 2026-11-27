@@ -16,6 +16,7 @@ from astropy import units as u
 from astropy.table import Table
 
 from relphot.catalogs import (
+    _angular_sep_deg,
     _gaia_chunks,
     compute_neighbour_dilution,
     fetch_gaia_neighbours,
@@ -269,6 +270,135 @@ def test_fetch_gaia_neighbours_retries_a_failing_chunk(monkeypatch, tmp_path) ->
 
 def test_fetch_gaia_neighbours_empty_reply_raises_and_is_not_cached(monkeypatch, tmp_path) -> None:
     _install_fake_vizier(monkeypatch, lambda _i: [])
-    with pytest.raises(RuntimeError, match="no rows"):
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    with pytest.raises(RuntimeError, match="empty Gaia VizieR reply"):
         fetch_gaia_neighbours(79.5, -70.9, 0.2, _gaia_settings(tmp_path))
     assert list(tmp_path.glob("*.ecsv")) == []
+
+
+def _write_cached_cone(tmp_path, ra_c: float, dec_c: float, radius_deg: float, rows: Table) -> None:
+    name = f"gaia_neighbours_{ra_c:.4f}_{dec_c:.4f}_{radius_deg:.4f}.ecsv"
+    rows.write(tmp_path / name, format="ascii.ecsv")
+
+
+def test_superset_gaia_cache_is_cut_without_query(monkeypatch, tmp_path) -> None:
+    _install_fake_vizier(monkeypatch, lambda _i: [])
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    # cached cone: centre (80, -70), r = 1.2; ids 1 and 2 lie inside the requested cone
+    # (centre (80.05, -70.02), r = 1.0), id 3 lies inside the cached cone only
+    _write_cached_cone(
+        tmp_path, 80.0, -70.0, 1.2,
+        Table({
+            "ra_deg": [80.05, 80.3, 80.05], "dec_deg": [-70.02, -70.02, -68.92],
+            "gaia_id": ["1", "2", "3"], "gmag": [15.0, 16.0, 17.0],
+        }),
+    )
+    result = fetch_gaia_neighbours(80.05, -70.02, 1.0, _gaia_settings(tmp_path))
+
+    assert _FakeVizier.calls == []  # VizieR never queried
+    assert sorted(str(g) for g in result["gaia_id"]) == ["1", "2"]
+    assert (tmp_path / "gaia_neighbours_80.0500_-70.0200_1.0000.ecsv").is_file()
+
+
+def test_superset_requires_containment(monkeypatch, tmp_path) -> None:
+    _install_fake_vizier(monkeypatch, lambda _i: [_gaia_reply_table()])
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    # same radius as the request but a shifted centre: the cached cone does not contain it
+    _write_cached_cone(
+        tmp_path, 80.0, -70.0, 1.0,
+        Table({"ra_deg": [80.05], "dec_deg": [-70.02], "gaia_id": ["1"], "gmag": [15.0]}),
+    )
+    fetch_gaia_neighbours(80.05, -70.02, 1.0, _gaia_settings(tmp_path))
+    assert len(_FakeVizier.calls) > 0
+
+
+def test_empty_box_reply_is_retried(monkeypatch, tmp_path) -> None:
+    def reply(idx):
+        return [] if idx == 0 else [_gaia_reply_table()]
+
+    _install_fake_vizier(monkeypatch, reply)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    result = fetch_gaia_neighbours(79.5, -70.9, 0.2, _gaia_settings(tmp_path))
+
+    first = _FakeVizier.calls[0][0]
+    same_box = [
+        c for c, _, _ in _FakeVizier.calls if (c.ra.deg, c.dec.deg) == (first.ra.deg, first.dec.deg)
+    ]
+    assert len(same_box) == 2
+    assert len(_FakeVizier.calls) == 5  # 4 boxes plus one retry
+    assert sorted(str(g) for g in result["gaia_id"]) == ["1", "2", "3"]
+
+
+def _box_index(centre, boxes) -> int:
+    for i, (r, d, _s) in enumerate(boxes):
+        if abs(centre.dec.deg - d) < 1e-9 and abs(centre.ra.deg - r) < 1e-9:
+            return i
+    raise AssertionError("query centre is not a box of the grid")
+
+
+def _box_rows(box, n: int, seed: int) -> Table:
+    ra_b, dec_b, side = box
+    rng = np.random.default_rng(seed)
+    half = side / 2.0
+    return Table({
+        "RA_ICRS": ra_b + rng.uniform(-half, half, n) / np.cos(np.radians(dec_b)),
+        "DE_ICRS": dec_b + rng.uniform(-half, half, n),
+        "Source": np.arange(n) + seed * 100000,
+        "Gmag": np.full(n, 15.0),
+    })
+
+
+def _box_reply(boxes, short_box: int, short_calls: int):
+    """Every box returns 200 rows; ``short_box`` returns 5 rows for its first ``short_calls``
+    queries."""
+    seen: dict[int, int] = {}
+
+    def reply(_idx):
+        i = _box_index(_FakeVizier.calls[-1][0], boxes)
+        k = seen.get(i, 0)
+        seen[i] = k + 1
+        n = 5 if (i == short_box and k < short_calls) else 200
+        return [_box_rows(boxes[i], n, seed=i)]
+
+    return reply
+
+
+_TRUNC_RA, _TRUNC_DEC, _TRUNC_R = 79.5, -70.9, 0.6
+
+
+def _interior_box_index(boxes) -> int:
+    # the box nearest the cone centre is always wholly inside the cone for this radius
+    low = min(
+        range(len(boxes)),
+        key=lambda i: abs(boxes[i][1] - _TRUNC_DEC) + abs(boxes[i][0] - _TRUNC_RA),
+    )
+    r, d, s = boxes[low]
+    assert _angular_sep_deg(_TRUNC_RA, _TRUNC_DEC, r, d) + s * np.sqrt(2.0) / 2.0 <= _TRUNC_R
+    return low
+
+
+def test_truncated_interior_box_raises_and_is_not_cached(monkeypatch, tmp_path) -> None:
+    boxes = _gaia_chunks(_TRUNC_RA, _TRUNC_DEC, _TRUNC_R)
+    low = _interior_box_index(boxes)
+    _install_fake_vizier(monkeypatch, _box_reply(boxes, low, short_calls=10**6))
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    with pytest.raises(RuntimeError, match="truncated VizieR reply"):
+        fetch_gaia_neighbours(_TRUNC_RA, _TRUNC_DEC, _TRUNC_R, _gaia_settings(tmp_path))
+    low_queries = [c for c, _, _ in _FakeVizier.calls if _box_index(c, boxes) == low]
+    assert len(low_queries) == 1 + 5  # initial query plus _GAIA_RETRIES re-queries
+    assert list(tmp_path.glob("*.ecsv")) == []
+
+
+def test_truncated_box_recovers(monkeypatch, tmp_path) -> None:
+    boxes = _gaia_chunks(_TRUNC_RA, _TRUNC_DEC, _TRUNC_R)
+    low = _interior_box_index(boxes)
+    # short on the initial query and on the first re-query, normal from the second re-query
+    _install_fake_vizier(monkeypatch, _box_reply(boxes, low, short_calls=2))
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    result = fetch_gaia_neighbours(_TRUNC_RA, _TRUNC_DEC, _TRUNC_R, _gaia_settings(tmp_path))
+    low_queries = [c for c, _, _ in _FakeVizier.calls if _box_index(c, boxes) == low]
+    assert len(low_queries) == 3
+    assert len(result) > 200  # the recovered box contributes its full 200 rows
+    assert len(list(tmp_path.glob("*.ecsv"))) == 1
