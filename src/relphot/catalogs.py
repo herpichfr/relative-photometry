@@ -431,7 +431,9 @@ def match_known_planets(
 
 
 _GAIA_CHUNK_DEG = 0.3  # a ~1 deg Gaia cone (~2.3M rows) is cut off by the CfA mirror (~60 s)
-_GAIA_RETRIES = 3
+_GAIA_RETRIES = 5
+# each box is widened by this on every side: VizieR boxes leave ~1" gaps between RA neighbours
+_GAIA_PAD_DEG = 0.01
 
 
 def _gaia_chunks(ra_c: float, dec_c: float, radius_deg: float, chunk_deg: float = _GAIA_CHUNK_DEG):
@@ -487,7 +489,7 @@ def fetch_gaia_neighbours(
                         attempt + 1,
                         exc_info=True,
                     )
-                    time.sleep(10.0 * (attempt + 1))
+                    time.sleep(30.0 * (attempt + 1))
 
         if abs(dec_c) + radius_deg > 85.0:  # near a pole the box grid is invalid: one cone
             results = [
@@ -495,7 +497,11 @@ def fetch_gaia_neighbours(
             ]
         else:
             results = [
-                _query(SkyCoord(ra=r * u.deg, dec=d * u.deg), width=s * u.deg, height=s * u.deg)
+                _query(
+                    SkyCoord(ra=r * u.deg, dec=d * u.deg),
+                    width=(s + 2 * _GAIA_PAD_DEG) * u.deg,
+                    height=(s + 2 * _GAIA_PAD_DEG) * u.deg,
+                )
                 for r, d, s in _gaia_chunks(ra_c, dec_c, radius_deg)
             ]
         parts = [res[0] for res in results if res is not None and len(res) > 0]

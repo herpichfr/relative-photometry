@@ -12,6 +12,7 @@ from typing import ClassVar
 
 import numpy as np
 import pytest
+from astropy import units as u
 from astropy.table import Table
 
 from relphot.catalogs import (
@@ -242,6 +243,9 @@ def test_fetch_gaia_neighbours_chunks_dedupes_and_uses_mirror(monkeypatch, tmp_p
         kw["vizier_server"] == "vizier.cfa.harvard.edu" for kw in _FakeVizier.instances
     )
     assert len(_FakeVizier.calls) == 4  # 0.4 deg cone -> 2x2 boxes of 0.2 deg
+    for _c, _cat, geometry in _FakeVizier.calls:
+        assert geometry["width"].to_value(u.deg) == pytest.approx(0.2 + 0.02)
+        assert geometry["height"].to_value(u.deg) == pytest.approx(0.2 + 0.02)
     assert sorted(str(g) for g in result["gaia_id"]) == ["1", "2", "3"]
     assert len(result) == 3
     assert len(list(tmp_path.glob("*.ecsv"))) == 1
