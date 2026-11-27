@@ -135,7 +135,7 @@ class VariableSettings:
     """Known-variable-star cross-match, used to exclude reference candidates.
 
     ``catalogs`` are VizieR catalogue identifiers queried through
-    ``astroquery.vizier`` (an optional dependency -- see the ``variables``
+    ``astroquery.vizier`` from ``vizier_server`` (an optional dependency -- see the ``variables``
     extra); ``extra_catalogs`` appends further VizieR IDs (e.g. OGLE for
     Magellanic fields) without displacing the defaults. Results are cached
     per (catalogue, rounded field centre, radius) as ECSV under
@@ -151,6 +151,16 @@ class VariableSettings:
     extra_catalogs: tuple[str, ...] = ()
     match_radius_arcsec: float = 2.0
     cache_dir: str = "~/.cache/relphot/variables"
+    #: VizieR host used by EVERY relphot VizieR query (known variables here, the Gaia neighbour
+    #: query of relphot.catalogs). The CDS main server vizier.cds.unistra.fr has answered HTTP 404
+    #: on /viz-bin/* since 2026-11-23; the CfA mirror answers.
+    vizier_server: str = "vizier.cfa.harvard.edu"
+    #: Read timeout, seconds, of one VizieR request (astroquery's default is 60).
+    vizier_timeout_s: float = 300.0
+
+    def vizier_kwargs(self) -> dict[str, object]:
+        """Keyword arguments for ``astroquery.vizier.Vizier(...)``."""
+        return {"vizier_server": self.vizier_server, "timeout": self.vizier_timeout_s}
 
 
 @dataclass(frozen=True, slots=True)

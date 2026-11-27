@@ -135,13 +135,15 @@ def _standardise_radec(table: Table, catalog: str) -> Table | None:
     return None
 
 
-def _query_vizier(catalog: str, ra_c: float, dec_c: float, radius_deg: float) -> Table:
+def _query_vizier(
+    catalog: str, ra_c: float, dec_c: float, radius_deg: float, vizier_kwargs: dict
+) -> Table:
     """Cone-search one VizieR catalogue. Requires astroquery (lazy import)."""
     from astropy import units as u
     from astropy.coordinates import SkyCoord
     from astroquery.vizier import Vizier
 
-    vizier = Vizier(columns=["**"], row_limit=-1)
+    vizier = Vizier(columns=["**"], row_limit=-1, **vizier_kwargs)
     centre = SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg)
     result = vizier.query_region(centre, radius=radius_deg * u.deg, catalog=catalog)
 
@@ -179,7 +181,7 @@ def fetch_known_variables(
             table = Table.read(cache_path, format="ascii.ecsv")
             logger.info("%s: %d known variables (cached)", catalog, len(table))
         else:
-            table = _query_vizier(catalog, ra_c, dec_c, radius_deg)
+            table = _query_vizier(catalog, ra_c, dec_c, radius_deg, var_settings.vizier_kwargs())
             table.write(cache_path, format="ascii.ecsv", overwrite=True)
             logger.info("%s: %d known variables (queried)", catalog, len(table))
         if len(table):

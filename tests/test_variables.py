@@ -88,7 +88,7 @@ def test_empty_fetch_result_flags_nothing() -> None:
 def test_fetch_known_variables_caches_to_ecsv(tmp_path, monkeypatch) -> None:
     calls = {"n": 0}
 
-    def fake_query(_catalog, _ra_c, _dec_c, _radius_deg):
+    def fake_query(_catalog, _ra_c, _dec_c, _radius_deg, _vizier_kwargs):
         calls["n"] += 1
         return Table({"ra_deg": [10.0], "dec_deg": [-30.0]})
 

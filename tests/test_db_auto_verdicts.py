@@ -656,6 +656,60 @@ def test_reload_search_needs_a_loaded_night_and_search_metrics(test_conn, tmp_pa
         reload_search_detections(test_conn, root, settings=_SETTINGS)
 
 
+def test_reload_search_upserts_catalog_matches_and_gaia_ids_and_keeps_vetted_events(
+    test_conn, tmp_path,
+) -> None:
+    root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
+    _write_night1(root)
+    report = load_night(test_conn, root, settings=_SETTINGS)
+    objs = _star_objs(test_conn)
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE relphot.detection SET status = 'CONFIRMED' "
+            "WHERE night_id = %s AND kind = 'transit'",
+            (report.night_id,),
+        )
+    test_conn.commit()
+
+    def _vetted_rows():
+        with test_conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM relphot.detection WHERE night_id = %s AND kind = 'transit' "
+                "ORDER BY det_id", (report.night_id,),
+            )
+            return cur.fetchall()
+
+    before = _vetted_rows()
+    assert len(before) == 1  # the one transit event of the night, now CONFIRMED
+
+    def edit(sm) -> None:
+        sm.loc[0, "known_variable"] = True
+        sm.loc[0, "known_variable_name"] = "V* TEST"
+        sm.loc[0, "known_variable_type"] = "EA"
+        sm.loc[0, "gaia_id"] = "4000000000000000001"
+        sm.loc[0, "neighbour_sep_arcsec"] = 3.0
+
+    _edit_metrics(root, edit)
+    rep = reload_search_detections(test_conn, root, settings=_SETTINGS)
+
+    assert rep.n_catalog_rows >= 1 and rep.n_gaia_rows >= 1
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT type FROM relphot.catalog_match WHERE obj_id = %s AND name = 'V* TEST'",
+            (objs[0],),
+        )
+        assert cur.fetchall() == [("EA",)]
+        cur.execute(
+            "SELECT gaia_id, neighbour_sep_arcsec, known FROM relphot.object WHERE obj_id = %s",
+            (objs[0],),
+        )
+        gaia_id, sep, known = cur.fetchone()
+    assert gaia_id == "4000000000000000001"
+    assert sep == pytest.approx(3.0)
+    assert known is True
+    assert _vetted_rows() == before  # the CONFIRMED event is identical, same det_id and columns
+
+
 def test_load_night_keeps_the_edge_clip_epochs_in_the_detection_extra(test_conn, tmp_path) -> None:
     root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
     _write_night1(root)

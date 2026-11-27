@@ -160,12 +160,14 @@ def _standardise_variable_table(table: Table) -> Table | None:
     return out
 
 
-def _query_vizier_detailed(catalog: str, ra_c: float, dec_c: float, radius_deg: float) -> Table:
+def _query_vizier_detailed(
+    catalog: str, ra_c: float, dec_c: float, radius_deg: float, vizier_kwargs: dict
+) -> Table:
     from astropy import units as u
     from astropy.coordinates import SkyCoord
     from astroquery.vizier import Vizier
 
-    vizier = Vizier(columns=["**"], row_limit=-1)
+    vizier = Vizier(columns=["**"], row_limit=-1, **vizier_kwargs)
     centre = SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg)
     result = vizier.query_region(centre, radius=radius_deg * u.deg, catalog=catalog)
 
@@ -195,7 +197,9 @@ def fetch_known_variables_detailed(
     for catalog in catalogs:
         table = _cached(
             cache_dir, f"varmeta_{catalog}", ra_c, dec_c, radius_deg,
-            lambda catalog=catalog: _query_vizier_detailed(catalog, ra_c, dec_c, radius_deg),
+            lambda catalog=catalog: _query_vizier_detailed(
+                catalog, ra_c, dec_c, radius_deg, settings.variable.vizier_kwargs()
+            ),
         )
         if len(table):
             tables.append(table)
@@ -426,6 +430,27 @@ def match_known_planets(
     return PlanetMatchResult(matched, name, period, depth, is_toi)
 
 
+_GAIA_CHUNK_DEG = 0.3  # a ~1 deg Gaia cone (~2.3M rows) is cut off by the CfA mirror (~60 s)
+_GAIA_RETRIES = 3
+
+
+def _gaia_chunks(ra_c: float, dec_c: float, radius_deg: float, chunk_deg: float = _GAIA_CHUNK_DEG):
+    """``[(ra, dec, side_deg), ...]``: square VizieR boxes (true-angle side <= chunk_deg) tiling
+    the cone's bounding square; boxes wholly outside the cone are dropped."""
+    n = max(1, int(np.ceil(2.0 * radius_deg / chunk_deg)))
+    side = 2.0 * radius_deg / n
+    offs = (np.arange(n) + 0.5) * side - radius_deg
+    reach = radius_deg + side * np.sqrt(0.5)
+    out = []
+    for dy in offs:
+        dec = dec_c + float(dy)
+        cos_dec = max(float(np.cos(np.radians(dec))), 1e-3)
+        for dx in offs:
+            if np.hypot(dx, dy) <= reach:
+                out.append(((ra_c + float(dx) / cos_dec) % 360.0, dec, side))
+    return out
+
+
 def fetch_gaia_neighbours(
     ra_c: float, dec_c: float, radius_deg: float, settings: Settings
 ) -> Table:
@@ -437,28 +462,58 @@ def fetch_gaia_neighbours(
     cache_dir = Path(settings.search.cache_dir).expanduser()
 
     def _fetch() -> Table:
+        import time
+
         from astropy import units as u
         from astropy.coordinates import SkyCoord
         from astroquery.vizier import Vizier
 
-        vizier = Vizier(columns=["RA_ICRS", "DE_ICRS", "Source", "Gmag"], row_limit=-1)
-        centre = SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg)
-        result = vizier.query_region(
-            centre, radius=radius_deg * u.deg, catalog=settings.search.gaia_catalog
+        vizier = Vizier(
+            columns=["RA_ICRS", "DE_ICRS", "Source", "Gmag"], row_limit=-1,
+            **settings.variable.vizier_kwargs(),
         )
-        empty = Table(
-            names=[_RA_COL, _DEC_COL, "gaia_id", "gmag"],
-            dtype=[np.float64, np.float64, str, np.float64],
-        )
-        if result is None or len(result) == 0:
-            return empty
-        table = result[0]
+
+        def _query(centre, **geometry):
+            for attempt in range(_GAIA_RETRIES):
+                try:
+                    return vizier.query_region(
+                        centre, catalog=settings.search.gaia_catalog, **geometry
+                    )
+                except Exception:
+                    if attempt == _GAIA_RETRIES - 1:
+                        raise
+                    logger.warning(
+                        "Gaia VizieR chunk failed (attempt %d), retrying",
+                        attempt + 1,
+                        exc_info=True,
+                    )
+                    time.sleep(10.0 * (attempt + 1))
+
+        if abs(dec_c) + radius_deg > 85.0:  # near a pole the box grid is invalid: one cone
+            results = [
+                _query(SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg), radius=radius_deg * u.deg)
+            ]
+        else:
+            results = [
+                _query(SkyCoord(ra=r * u.deg, dec=d * u.deg), width=s * u.deg, height=s * u.deg)
+                for r, d, s in _gaia_chunks(ra_c, dec_c, radius_deg)
+            ]
+        parts = [res[0] for res in results if res is not None and len(res) > 0]
+        if not parts:
+            # a Gaia field is never empty: raise so an empty reply is not cached
+            raise RuntimeError("Gaia VizieR query returned no rows")
+        table = vstack(parts, metadata_conflicts="silent")
         out = Table()
         out[_RA_COL] = np.asarray(table["RA_ICRS"], dtype=np.float64)
         out[_DEC_COL] = np.asarray(table["DE_ICRS"], dtype=np.float64)
         out["gaia_id"] = np.asarray(table["Source"], dtype=str)
         out["gmag"] = np.asarray(table["Gmag"], dtype=np.float64)
-        return out
+        _, first = np.unique(out["gaia_id"], return_index=True)  # boxes overlap at their edges
+        out = out[np.sort(first)]
+        centre_vec = unit_vectors(np.array([ra_c]), np.array([dec_c]))[0]
+        vec = unit_vectors(np.asarray(out[_RA_COL]), np.asarray(out[_DEC_COL]))
+        chord = np.linalg.norm(vec - centre_vec, axis=1)
+        return out[chord <= 2.0 * np.sin(np.radians(radius_deg) / 2.0)]  # the original cone
 
     return _cached(cache_dir, "gaia_neighbours", ra_c, dec_c, radius_deg, _fetch)
 

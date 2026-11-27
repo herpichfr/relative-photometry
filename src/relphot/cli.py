@@ -1661,6 +1661,7 @@ def _run_db_reload_search(args: argparse.Namespace) -> int:
                 f"var_vetted_kept={report.n_var_vetted_kept} "
                 f"var_new_skipped_vetted={report.n_var_skipped_vetted} "
                 f"var_new_skipped_no_star={report.n_var_skipped_no_star} "
+                f"catalog_rows={report.n_catalog_rows} gaia_rows={report.n_gaia_rows} "
                 f"elapsed={report.elapsed_s:.1f}s"
             )
     finally:

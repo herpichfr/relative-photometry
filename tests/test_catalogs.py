@@ -5,11 +5,19 @@ Every test injects a fake fetcher; none touches the network or requires astroque
 
 from __future__ import annotations
 
+import sys
+import types
+from dataclasses import replace
+from typing import ClassVar
+
 import numpy as np
+import pytest
 from astropy.table import Table
 
 from relphot.catalogs import (
+    _gaia_chunks,
     compute_neighbour_dilution,
+    fetch_gaia_neighbours,
     is_disqualifying_variable_type,
     match_known_planets,
     match_known_variables,
@@ -155,3 +163,108 @@ def test_is_disqualifying_variable_type() -> None:
     assert not is_disqualifying_variable_type("SOLAR_LIKE", settings)
     assert not is_disqualifying_variable_type("ROT", settings)
     assert not is_disqualifying_variable_type("", settings)
+
+
+def test_gaia_chunks_cover_the_cone() -> None:
+    ra_c, dec_c, r = 79.5, -70.9, 1.05
+    chunks = _gaia_chunks(ra_c, dec_c, r)
+    assert all(side <= 0.3 + 1e-12 for _, _, side in chunks)
+    assert len(chunks) < (2 * r / 0.3 + 1) ** 2
+
+    grid = np.arange(-r, r + 1e-9, 0.05)
+    for dy in grid:
+        for dx in grid:
+            if np.hypot(dx, dy) > r:
+                continue
+            ra_p, dec_p = ra_c + dx / np.cos(np.radians(dec_c)), dec_c + dy
+            covered = False
+            for ra_b, dec_b, side in chunks:
+                cos_b = np.cos(np.radians(dec_b))
+                d_dec = dec_p - dec_b
+                d_ra = (ra_p - ra_b + 180.0) % 360.0 - 180.0
+                if abs(d_dec) <= side / 2 + 1e-9 and abs(d_ra * cos_b) <= side / 2 + 0.01:
+                    covered = True
+                    break
+            assert covered, (ra_p, dec_p)
+
+
+class _FakeVizier:
+    """Records constructor kwargs and query geometry; returns one table per call."""
+
+    instances: ClassVar[list] = []
+    calls: ClassVar[list] = []
+    reply: ClassVar = None  # callable(call_index) -> list of tables, or an exception to raise
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
+        _FakeVizier.instances.append(kwargs)
+
+    def query_region(self, centre, catalog=None, **geometry):
+        idx = len(_FakeVizier.calls)
+        _FakeVizier.calls.append((centre, catalog, geometry))
+        return _FakeVizier.reply(idx)
+
+
+def _gaia_reply_table() -> Table:
+    # source 1 is a duplicate in every box (shared edge), 2 and 3 are in the cone, 9 is far away
+    return Table(
+        {
+            "RA_ICRS": [79.5, 79.6, 79.5, 80.5],
+            "DE_ICRS": [-70.9, -70.9, -71.0, -70.9],
+            "Source": [1, 2, 3, 9],
+            "Gmag": [15.0, 16.0, 17.0, 12.0],
+        }
+    )
+
+
+def _install_fake_vizier(monkeypatch, reply) -> None:
+    _FakeVizier.instances = []
+    _FakeVizier.calls = []
+    _FakeVizier.reply = reply
+    pkg = types.ModuleType("astroquery")
+    mod = types.ModuleType("astroquery.vizier")
+    mod.Vizier = _FakeVizier
+    pkg.vizier = mod
+    monkeypatch.setitem(sys.modules, "astroquery", pkg)
+    monkeypatch.setitem(sys.modules, "astroquery.vizier", mod)
+
+
+def _gaia_settings(tmp_path) -> Settings:
+    settings = Settings()
+    return replace(settings, search=replace(settings.search, cache_dir=str(tmp_path)))
+
+
+def test_fetch_gaia_neighbours_chunks_dedupes_and_uses_mirror(monkeypatch, tmp_path) -> None:
+    _install_fake_vizier(monkeypatch, lambda _i: [_gaia_reply_table()])
+    result = fetch_gaia_neighbours(79.5, -70.9, 0.2, _gaia_settings(tmp_path))
+
+    assert _FakeVizier.instances and all(
+        kw["vizier_server"] == "vizier.cfa.harvard.edu" for kw in _FakeVizier.instances
+    )
+    assert len(_FakeVizier.calls) == 4  # 0.4 deg cone -> 2x2 boxes of 0.2 deg
+    assert sorted(str(g) for g in result["gaia_id"]) == ["1", "2", "3"]
+    assert len(result) == 3
+    assert len(list(tmp_path.glob("*.ecsv"))) == 1
+
+
+def test_fetch_gaia_neighbours_retries_a_failing_chunk(monkeypatch, tmp_path) -> None:
+    def reply(idx):
+        if idx < 2:
+            raise RuntimeError("mirror timeout")
+        return [_gaia_reply_table()]
+
+    _install_fake_vizier(monkeypatch, reply)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    result = fetch_gaia_neighbours(79.5, -70.9, 0.2, _gaia_settings(tmp_path))
+
+    assert len(_FakeVizier.calls) == 6  # first chunk: 3 attempts, then 3 more chunks
+    first_centres = {(c.ra.deg, c.dec.deg) for c, _, _ in _FakeVizier.calls[:3]}
+    assert len(first_centres) == 1
+    assert len(result) == 3
+
+
+def test_fetch_gaia_neighbours_empty_reply_raises_and_is_not_cached(monkeypatch, tmp_path) -> None:
+    _install_fake_vizier(monkeypatch, lambda _i: [])
+    with pytest.raises(RuntimeError, match="no rows"):
+        fetch_gaia_neighbours(79.5, -70.9, 0.2, _gaia_settings(tmp_path))
+    assert list(tmp_path.glob("*.ecsv")) == []

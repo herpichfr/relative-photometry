@@ -339,3 +339,12 @@ def test_db_coincidence_settings_are_validated(tmp_path, body) -> None:
     cfg.write_text(f"[db]\n{body}\n")
     with pytest.raises(ConfigError):
         load_settings(cfg)
+
+
+def test_variable_vizier_host_defaults_to_the_cfa_mirror() -> None:
+    settings = Settings()
+    assert settings.variable.vizier_server == "vizier.cfa.harvard.edu"
+    assert settings.variable.vizier_kwargs() == {
+        "vizier_server": "vizier.cfa.harvard.edu",
+        "timeout": 300.0,
+    }

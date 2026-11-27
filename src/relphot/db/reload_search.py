@@ -52,6 +52,9 @@ import psycopg
 from relphot.config import Settings
 from relphot.db.load_night import (
     _discover_lc_files,
+    _infer_variable_catalog,
+    _nan_to_none,
+    _optional_col,
     _transit_detection_row,
     _transit_extra_cols,
     _variable_detection_row,
@@ -86,6 +89,94 @@ class ReloadSearchReport:
     n_var_skipped_vetted: int
     n_var_skipped_no_star: int
     elapsed_s: float
+    #: ``catalog_match`` rows upserted (known variables + known planets) and Gaia neighbour rows
+    n_catalog_rows: int = 0
+    n_gaia_rows: int = 0
+
+
+def _upsert_catalog_and_gaia(cur, df_sm, star_to_obj) -> tuple[int, int, set[int]]:
+    """Upsert ``catalog_match`` rows and fill ``object.gaia_id`` / ``neighbour_sep_arcsec`` from the
+    search metrics exactly as ``load-night`` does. Never deletes."""
+    if "known_variable_name" not in df_sm.columns or "gaia_id" not in df_sm.columns:
+        return 0, 0, set()
+
+    catalog_rows = []
+    gaia_rows = []
+    for row in df_sm.itertuples(index=False):
+        obj_id = star_to_obj.get(int(row.star_id))
+        if obj_id is None:
+            continue
+
+        var_name = str(row.known_variable_name) if row.known_variable else ""
+        if var_name:
+            var_type = str(row.known_variable_type)
+            catalog_rows.append(
+                (
+                    obj_id, _infer_variable_catalog(var_name), var_name,
+                    var_type or None,
+                    _nan_to_none(row.known_variable_period_days),
+                    _optional_col(row, "known_variable_period_err_days"),
+                )
+            )
+        planet_name = str(row.known_planet_name) if row.known_planet else ""
+        if planet_name:
+            catalog_rows.append(
+                (
+                    obj_id,
+                    "TOI" if row.known_planet_is_toi else "NASA Exoplanet Archive",
+                    planet_name, None,
+                    _nan_to_none(row.known_planet_period_days),
+                    _optional_col(row, "known_planet_period_err_days"),
+                )
+            )
+
+        gaia_id = str(row.gaia_id) if row.gaia_id else ""
+        sep = _nan_to_none(row.neighbour_sep_arcsec)
+        if gaia_id or sep is not None:
+            gaia_rows.append((obj_id, gaia_id or None, sep))
+
+    if catalog_rows:
+        cur.executemany(
+            """
+            INSERT INTO relphot.catalog_match
+                (obj_id, catalog, name, type, period, period_err)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (obj_id, catalog, name) DO UPDATE SET
+                type = EXCLUDED.type, period = EXCLUDED.period,
+                period_err = EXCLUDED.period_err
+            """,
+            catalog_rows,
+        )
+    if gaia_rows:
+        # ON COMMIT DROP ends the table with this transaction; DROP first in case an earlier
+        # step of the same transaction already created it
+        cur.execute("DROP TABLE IF EXISTS tmp_gaia")
+        cur.execute(
+            "CREATE TEMP TABLE tmp_gaia "
+            "(obj_id bigint, gaia_id text, neighbour_sep_arcsec real) "
+            "ON COMMIT DROP"
+        )
+        with cur.copy(
+            "COPY tmp_gaia (obj_id, gaia_id, neighbour_sep_arcsec) FROM STDIN"
+        ) as copy:
+            for r in gaia_rows:
+                copy.write_row(r)
+        cur.execute(
+            """
+            UPDATE relphot.object o SET gaia_id = t.gaia_id
+            FROM tmp_gaia t
+            WHERE o.obj_id = t.obj_id AND o.gaia_id IS NULL AND t.gaia_id IS NOT NULL
+            """
+        )
+        cur.execute(
+            """
+            UPDATE relphot.object o SET neighbour_sep_arcsec = t.neighbour_sep_arcsec
+            FROM tmp_gaia t
+            WHERE o.obj_id = t.obj_id AND o.neighbour_sep_arcsec IS NULL
+                AND t.neighbour_sep_arcsec IS NOT NULL
+            """
+        )
+    return len(catalog_rows), len(gaia_rows), {row[0] for row in catalog_rows}
 
 
 def reload_search_detections(
@@ -234,6 +325,8 @@ def reload_search_detections(
                     ) as copy:
                         for r in var_rows:
                             copy.write_row(r)
+            n_cat, n_gaia, cat_objs = _upsert_catalog_and_gaia(cur, df_sm, star_to_obj)
+            touched.update(cat_objs)
             if touched:
                 cur.execute(
                     "UPDATE relphot.object SET data_updated_at = now() WHERE obj_id = ANY(%s)",
@@ -258,6 +351,7 @@ def reload_search_detections(
         n_var_inserted=n_var_inserted, n_var_skipped_vetted=n_var_skipped_vetted,
         n_var_skipped_no_star=n_var_skipped_no_star,
         elapsed_s=time.monotonic() - t0,
+        n_catalog_rows=n_cat, n_gaia_rows=n_gaia,
     )
     logger.info(
         "night %s (%d): %d unvetted search events replaced by %d, %d vetted kept, "
@@ -270,5 +364,9 @@ def reload_search_detections(
         "%d new skipped (vetted object), %d (no star_night)",
         label, night_id, report.n_var_deleted, report.n_var_inserted, report.n_var_vetted_kept,
         report.n_var_skipped_vetted, report.n_var_skipped_no_star,
+    )
+    logger.info(
+        "night %s (%d): %d catalogue matches upserted, %d Gaia neighbour rows",
+        label, night_id, report.n_catalog_rows, report.n_gaia_rows,
     )
     return report
