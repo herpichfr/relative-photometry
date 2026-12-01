@@ -56,16 +56,17 @@ def ids(test_conn) -> dict:
     cur = conn.cursor()
 
     cur.execute(
-        "INSERT INTO relphot.night (telescope, night_date, label, site_lat, site_lon, site_elev, "
-        "n_frames, n_kept, source_dir, loaded_at) VALUES "
-        "('T80S', '2025-01-01', '20250101', -30.2, -70.8, 2200, 3, 3, '/data/n1', now()) "
+        "INSERT INTO relphot.night (telescope, object, night_date, label, site_lat, site_lon, "
+        "site_elev, n_frames, n_kept, source_dir, loaded_at) VALUES "
+        "('T80S', 'MC0087', '2025-01-01', '20250101', -30.2, -70.8, 2200, 3, 3, '/data/n1', now()) "
         "RETURNING night_id"
     )
     (night1,) = cur.fetchone()
     cur.execute(
-        "INSERT INTO relphot.night (telescope, night_date, label, site_lat, site_lon, site_elev, "
-        "n_frames, n_kept, source_dir, loaded_at) VALUES "
-        "('T80S', '2025-01-02', '20250102', -30.2, -70.8, 2200, 3, 3, '/data/n2', now()) "
+        "INSERT INTO relphot.night (telescope, object, night_date, label, site_lat, site_lon, "
+        "site_elev, n_frames, n_kept, source_dir, loaded_at) VALUES "
+        "('T80S', 'OTHER01', '2025-01-02', '20250102', -30.2, -70.8, 2200, 3, 3, "
+        "'/data/n2', now()) "
         "RETURNING night_id"
     )
     (night2,) = cur.fetchone()
@@ -339,6 +340,18 @@ def test_search_cone(client) -> None:
     found = {row["obj_id"] for row in data["rows"]}
     assert ids["obj_exop"] in found
     assert ids["obj_var"] not in found
+
+
+def test_search_field_filter(client) -> None:
+    test_client, _ids = client
+    every = test_client.get("/api/search").json()["total"]
+    resp = test_client.get("/api/search", params={"field": "mc0087"})
+    assert resp.status_code == 200
+    on_n1 = resp.json()["total"]
+    assert 0 < on_n1 <= every
+    resp = test_client.get("/api/search", params={"field": "NOPE"})
+    assert resp.status_code == 200
+    assert resp.json()["total"] == 0
 
 
 def test_search_period_range(client) -> None:

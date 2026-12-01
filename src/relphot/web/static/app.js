@@ -83,6 +83,7 @@ function collectFilters() {
   const textFields = [
     ["filter-source-db", "source_db"],
     ["filter-telescope", "telescope"],
+    ["filter-field", "field"],
     ["filter-name", "name"],
     ["filter-gaia-id", "gaia_id"],
   ];

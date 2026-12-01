@@ -244,6 +244,9 @@ def _search_filters(
         default=None, description="objects with (or without) a repeated-event family"
     ),
     telescope: str | None = Query(default=None),
+    field: str | None = Query(
+        default=None, description="field / object name of a night, e.g. MC0087 (case-insensitive)"
+    ),
     name: str | None = Query(default=None),
     gaia_id: str | None = Query(default=None),
     ra: float | None = Query(default=None, description="cone search centre RA, degrees"),
@@ -268,7 +271,8 @@ def _search_filters(
         "known": known, "source_db": source_db, "status": status,
         "needs_review": needs_review, "user_reviewed": user_reviewed,
         "rerun_pending": rerun_pending, "has_repeat_family": has_repeat_family,
-        "telescope": telescope, "name": name, "gaia_id": gaia_id, "ra": ra, "dec": dec,
+        "telescope": telescope, "field": field, "name": name, "gaia_id": gaia_id, "ra": ra,
+        "dec": dec,
         "radius": radius, "mag_min": mag_min, "mag_max": mag_max, "period_min": period_min,
         "period_max": period_max, "snr_min": snr_min, "depth_min": depth_min,
         "tier_max": tier_max, "n_nights_min": n_nights_min, "night_from": night_from,
@@ -334,6 +338,13 @@ def _build_where(f: dict) -> tuple[str, dict[str, object]]:
             "WHERE sn.obj_id = o.obj_id AND n.telescope = %(telescope)s)"
         )
         params["telescope"] = f["telescope"]
+    if f["field"]:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM relphot.star_night sn "
+            "JOIN relphot.night n ON n.night_id = sn.night_id "
+            "WHERE sn.obj_id = o.obj_id AND lower(n.object) = lower(%(field)s))"
+        )
+        params["field"] = f["field"].strip()
     if f["name"]:
         clauses.append("o.name ILIKE %(name)s")
         params["name"] = f"%{f['name']}%"
