@@ -318,5 +318,10 @@ Rule: the DB holds the PERMANENT path. `relphot db load-night` and `load-multini
 3. `relphot db load-night /mnt/sto01/<TEL>/reduced/<NIGHT>/relphot` (the telescope is inferred from `<TEL>/reduced`);
 4. run `relphot multinight` on the permanent night directories (its npz records them) and load it from there;
 5. remove the staging copy.
+6. `relphot db scan-raw --archive <TEL>` (after `relphot db init` has applied schema v17): refreshes the raw-data
+   inventory (new raw files, the night's pipeline status) and links `relphot.frame.raw_id`; `load-night` itself
+   also links the loaded night. `relphot db scan-raw --dry-run` shows per-night status counts without touching
+   the database. Why a raw night was left out is recorded with `relphot db raw-rule add ...` (see
+   docs/DB_PLAN.md, "Raw-data inventory"). The web needs no extra step: the "Raw data" tab reads the tables.
 A night already in the DB under its staging path is moved with `--db` (rewrites `night.source_dir`, `frame.file_path`,
 `mn_run.stem` after a backup). The script never deletes the source.

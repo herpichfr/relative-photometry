@@ -1193,3 +1193,36 @@ def test_name_formatting_carries_59_999_seconds() -> None:
     deg = 10 + 30 / 60 + 59.99 / 3600
     assert _format_dec_dms(deg) == "+103100.0"
     assert _format_dec_dms(-deg) == "-103100.0"
+
+
+def test_load_night_links_frames_to_the_raw_inventory(test_conn, tmp_path) -> None:
+    with test_conn.cursor() as cur:
+        for i in range(5):
+            cur.execute(
+                "INSERT INTO relphot.raw_frame (archive, night_label, file_name, stem, raw_path, "
+                "frame_type) VALUES ('T80S', '20250101', %s, %s, %s, 'science')",
+                (f"frame{i:03d}.fits.fz", f"frame{i:03d}", f"/raw/frame{i:03d}.fits.fz"),
+            )
+    test_conn.commit()
+
+    root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
+    _write_night1(root)
+    report = load_night(test_conn, root, settings=_SETTINGS)
+
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT f.file_name, r.stem, r.relphot_state, r.status FROM relphot.frame f "
+            "JOIN relphot.raw_frame r ON r.raw_id = f.raw_id WHERE f.night_id = %s "
+            "ORDER BY f.frame_index",
+            (report.night_id,),
+        )
+        linked = cur.fetchall()
+    assert [row[1] for row in linked] == [f"frame{i:03d}" for i in range(5)]
+    assert [row[2] for row in linked] == ["kept"] * 4 + ["dropped"]
+    assert [row[3] for row in linked] == ["used"] * 4 + ["dropped_relphot"]
+
+    # a reload re-creates the frame rows and links them again
+    load_night(test_conn, root, settings=_SETTINGS)
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM relphot.frame WHERE raw_id IS NOT NULL")
+        assert cur.fetchone() == (5,)

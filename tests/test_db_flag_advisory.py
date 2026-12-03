@@ -85,7 +85,7 @@ def test_migration_016_adds_a_nullable_smallint_array_to_lightcurve(test_conn) -
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [16]
+    assert init_schema(test_conn) == [16, 17]
     with test_conn.cursor() as cur:
         cur.execute(
             "SELECT data_type, udt_name, is_nullable FROM information_schema.columns "

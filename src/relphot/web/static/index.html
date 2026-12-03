@@ -10,6 +10,10 @@
 <body>
 <header class="app-header">
   <h1>relphot results database</h1>
+  <nav id="tab-bar" class="tab-bar">
+    <button type="button" class="tab active" data-tab="results">Detections</button>
+    <button type="button" class="tab" data-tab="raw">Raw data</button>
+  </nav>
   <div id="rerun-global" hidden>
     <button type="button" id="btn-rerun-list" class="rerun-badge pending"
             title="RERUN requests of all objects still queued or running; click for the list"></button>
@@ -18,7 +22,7 @@
 </header>
 <div id="rerun-notices"></div>
 
-<main>
+<main id="main-results">
   <section id="search-panel" class="panel">
     <h2>Query window</h2>
     <form id="search-form">
@@ -667,6 +671,67 @@
   </section>
 </main>
 
+<main id="raw-main" hidden>
+  <section id="raw-filter-panel" class="panel">
+    <h2>Raw data inventory</h2>
+    <div id="raw-note" class="note"></div>
+    <form id="raw-filter-form" class="filter-grid">
+      <label>Archive <select id="raw-archive"><option value="">all</option></select></label>
+      <label>Field / object <input type="text" id="raw-object" placeholder="e.g. MC0087"></label>
+      <label>Night from <input type="text" id="raw-night-from" size="9" placeholder="YYYYMMDD"></label>
+      <label>Night to <input type="text" id="raw-night-to" size="9" placeholder="YYYYMMDD"></label>
+      <label>Status <select id="raw-status" multiple size="5"></select></label>
+      <label>Frame type <select id="raw-frame-type" multiple size="5"></select></label>
+      <label>File name <input type="text" id="raw-q" placeholder="contains"></label>
+      <label><input type="checkbox" id="raw-with-calib"> include calibration-only nights</label>
+      <div class="button-row">
+        <button type="submit">Apply</button>
+        <button type="button" id="raw-reset">Reset</button>
+        <a id="raw-csv" href="/api/raw/frames.csv" download>CSV of the filtered frames</a>
+      </div>
+    </form>
+  </section>
+
+  <section id="raw-nights-panel" class="panel">
+    <h3>Nights <span id="raw-nights-count" class="note"></span></h3>
+    <div class="table-scroll">
+      <table id="raw-nights-table"><thead></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <section id="raw-frames-panel" class="panel" hidden>
+    <h3 id="raw-frames-title">Frames</h3>
+    <div class="button-row">
+      <button type="button" id="raw-prev">Previous</button>
+      <button type="button" id="raw-next">Next</button>
+      <span id="raw-frames-count" class="note"></span>
+    </div>
+    <div class="table-scroll">
+      <table id="raw-frames-table"><thead></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <section id="raw-detail-panel" class="panel" hidden>
+    <h3 id="raw-detail-title">Frame</h3>
+    <dl id="raw-detail-dl" class="raw-dl"></dl>
+    <label>Header keyword filter <input type="text" id="raw-header-filter" placeholder="e.g. EXPTIME"></label>
+    <div class="table-scroll raw-header-scroll">
+      <table id="raw-header-table"><thead><tr><th>Keyword</th><th>Value</th></tr></thead>
+        <tbody></tbody></table>
+    </div>
+  </section>
+
+  <section id="raw-rules-panel" class="panel">
+    <details>
+      <summary>Dispositions (rules set with <code>relphot db raw-rule</code>)</summary>
+      <div class="table-scroll">
+        <table id="raw-rules-table"><thead></thead><tbody></tbody></table>
+      </div>
+    </details>
+  </section>
+</main>
+
 <script src="/static/app.js"></script>
+<script src="/static/raw.js"></script>
 </body>
 </html>

@@ -32,3 +32,18 @@ def test_edge_clipped_epochs_are_drawn_as_grey_crosses_and_auto_reasons_are_gene
     # the automatic-rejection wording no longer says it is only the cross-candidate check
     assert "rejected by the cross-candidate check" not in js
     assert "det.auto_reason" in js
+
+
+def test_raw_data_tab_is_wired_and_never_injects_database_text_as_html():
+    html = (STATIC / "index.html").read_text()
+    assert 'id="tab-bar"' in html and 'data-tab="raw"' in html
+    assert 'id="main-results"' in html and 'id="raw-main"' in html
+    assert '<script src="/static/raw.js"></script>' in html
+    js = (STATIC / "raw.js").read_text()
+    for endpoint in ("/api/raw/facets", "/api/raw/nights", "/api/raw/frames", "/api/raw/frame/",
+                     "/api/raw/rules", "/api/raw/frames.csv"):
+        assert endpoint in js
+    # header cards, notes and file names are data: they are written with textContent only
+    assert "innerHTML" not in js and "insertAdjacentHTML" not in js
+    # the read-only tab never writes
+    assert "method:" not in js and '"POST"' not in js

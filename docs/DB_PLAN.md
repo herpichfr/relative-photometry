@@ -538,6 +538,60 @@ outside every family stays a possible additional signal, and a family only ever 
 4. `relphot db load-night` per night (reload: user detections are kept), `relphot db load-multinight`.
 5. `relphot db analyze --all` (long-period series, aliases, coverage), then `deploy/install.sh worker`.
 
+## Raw-data inventory (schema v17)
+
+`relphot.raw_frame` has one row per raw FITS file of an archive (T80S, ROBO43; any other archive is one
+more `RawProfile` in `relphot.db.raw_profiles`), whether or not it was ever processed or used. It is filled
+by `relphot db scan-raw` on the host (the web container cannot see NFS) and read by the web tab "Raw data".
+
+- **Tables.** `raw_frame` (core header values normalised across instruments, pipeline evidence, derived
+  `status`), `raw_header` (full FITS header as jsonb, split off so grids never read it), `raw_rule`
+  (manual / marker dispositions), `raw_scan_dir` (incremental-scan bookkeeping), view `raw_night_summary`
+  (per night counts by status). `relphot.frame.raw_id` (nullable FK, `ON DELETE SET NULL`) links a loaded
+  frame to its raw file; everything downstream (`lightcurve.frame_index`, `star_night`, `detection`, `tie`)
+  already hangs off `frame`. Key: `(archive, night_label, file_name)`; `stem` (file name without
+  `.fits`/`.fits.fz`) is the join key to `<stem>_proc.fits`. Size + mtime only, no checksum.
+- **Header mapping.** `relphot.db.raw_profiles`: per archive an ordered keyword list per core field and
+  ordered frame-type rules (T80S: IMAGETYP in HDU 1; ROBO43: IMAGETYP is always LIGHT, only OBJECT says
+  bias/dark/flat). `MJD-OBS` is never trusted (some archives write a JD there); `mjd` comes from `DATE-OBS`.
+  `scan-raw --renormalise` re-derives the core columns from the stored headers without reading raw files.
+- **Status** (`status`, one value per frame; first match wins): `used` / `dropped_relphot` (loaded into
+  relphot, kept or not; reasons `quality_dropped`, `flagged`, `not_in_relphot_frames`) / `dropped_astrometry`
+  (`astrometry_rms` = residual rms above the pipeline's 0.5 arcsec, or `astrometry_failed`) /
+  `failed_reduction` (`status_reason` = the failed step, `read` or one of overscan, trim, bias, dark, flat,
+  mask, cosmics, gain, weight; step order taken from `change_log.jsonl`) / `unreadable` (header or integrity
+  BAD, only for a frame the pipeline never saw) / `excluded` (a `raw_rule`) / `calibration` (bias, dark, flat,
+  focus; reason `calibration_only_night` when the night has no science frame) / `failed_other` (a later
+  pipeline stage failed: the night's last `PIPELINE_FAIL: <stage>` or a missing PSF catalogue) / `reduced`
+  (pipeline done or partly done, not in relphot) / `not_processed` (`not_yet_processed`: the night has no
+  reduced directory; `not_in_pipeline_inputs`: the night was processed but this frame was not an input).
+  Pipeline evidence beats a rule that also matches. Detail columns: `proc_state`, `fail_stage`, `fail_step`,
+  `fail_message`, `steps_applied/skipped`, `astrom_state` (`solved`, `rejected_rms`, `failed`, `not_run`),
+  `phot_state` (`psf_ok`, `failed`, `not_run`), `relphot_state`, `calib_for` (reduced nights whose
+  `inputs_all.txt` list a calibration frame).
+- **Automatic vs manual.** From files: everything above, plus `UNUSABLE.txt` markers (becomes a
+  `source = 'marker'` rule `night_unusable` for science frames, first line as note). Manual:
+  `relphot db raw-rule add|list|rm` with a mandatory reason (`night_unusable`, `field_unusable`,
+  `block_skipped`, `too_sparse`, `too_bad_quality`, `other`) and note; a rule without `--frame-type` covers
+  science frames only; `--before/--after` bound `DATE-OBS` (UTC). Adding or removing a rule recomputes the
+  statuses at once.
+- **Paths.** Status files hold staging paths (`/ssdsto1/...`); they are ignored. Frames are keyed by night
+  directory + stem and product paths are rebuilt from the permanent reduced directory.
+- **Scan.** `relphot db scan-raw [--archive A] [--night N] [--root /mnt/sto01] [--force] [--renormalise]
+  [--no-link] [--dry-run] [--workers 8]`. Headers are read only for new or changed files (size, mtime in
+  ms); status files only when the reduced directory changed. `--dry-run` uses no database (no manual rules,
+  no relphot link). `load-night` and `reload-search` call the same link pass for their night.
+- **Web.** Tab "Raw data": per-night grid with counts by status, drill-down to frames, header viewer, rules;
+  `/api/raw/{facets,nights,frames,frames.csv,frame/{id},rules}`, all read-only (an empty answer plus a note
+  when the schema is older than v17). Rules are never edited from the web.
+
+Rules to record once, against the live database after `relphot db init` and a first `scan-raw`:
+
+```
+relphot db raw-rule add --archive T80S --night 20260119 --frame-type science --before 2026-01-20T03:00:00Z --reason block_skipped --note "first block (12 frames, 02:09-02:34 UT) skipped by user; only the second block was processed"
+relphot db raw-rule add --archive T80S --object MC0092 --reason field_unusable --note "too sparse and too few for long-term variability (user 2026-12-03)"
+```
+
 ## Build order
 
 1. podman + quadlet units, db image with q3c, schema + roles.
