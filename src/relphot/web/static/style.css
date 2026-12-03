@@ -763,3 +763,25 @@ button.rerun-badge.pending:hover {
     font-size: 0.85em;
     color: var(--warn-text);
 }
+
+/* --- tab bar and the "Raw data" tab (static/raw.js) --- */
+.tab-bar { display: inline-flex; gap: 0.25rem; margin-left: 1.5rem; }
+.tab-bar .tab { background: transparent; color: inherit; border: 1px solid var(--border, #ccc);
+  padding: 0.25rem 0.9rem; cursor: pointer; }
+.tab-bar .tab.active { background: var(--btn-bg); color: var(--btn-text); border-color: var(--btn-bg); }
+#raw-filter-form select[multiple] { min-width: 12rem; }
+#raw-nights-table td.num, #raw-frames-table td.num { text-align: right; }
+#raw-nights-table tbody tr, #raw-frames-table tbody tr { cursor: pointer; }
+#raw-nights-table tbody tr.current, #raw-frames-table tbody tr.current { background: var(--current-bg); }
+.chip { display: inline-block; min-width: 1.6em; padding: 0 0.4em; border-radius: 0.6em;
+  text-align: center; font-size: 0.85em; }
+.chip-used, .chip-reduced { background: var(--ok-bg); color: var(--ok); }
+.chip-dropped_relphot, .chip-dropped_astrometry, .chip-excluded, .chip-not_processed {
+  background: var(--warn-bg); color: var(--warn-text); }
+.chip-failed_reduction, .chip-failed_other, .chip-unreadable {
+  background: var(--failed-bg); color: var(--error); }
+.chip-calibration { background: var(--th-bg); }
+.raw-dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 1rem; }
+.raw-dl dt { font-weight: bold; }
+.raw-dl dd { margin: 0; overflow-wrap: anywhere; }
+.raw-header-scroll { max-height: 24rem; overflow: auto; }

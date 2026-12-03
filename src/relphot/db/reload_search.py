@@ -60,6 +60,7 @@ from relphot.db.load_night import (
     _variable_detection_row,
 )
 from relphot.db.refresh import refresh_objects
+from relphot.db.scan_raw import link_night
 from relphot.db.vetted import vetted_det_ids
 from relphot.exceptions import NightLoadError
 
@@ -342,6 +343,8 @@ def reload_search_detections(
     except Exception:
         conn.rollback()
         raise
+
+    link_night(conn, night_id)  # relphot.frame.raw_id; a no-op without the raw inventory
 
     report = ReloadSearchReport(
         night_id=night_id, label=label, n_deleted=len(doomed),

@@ -55,6 +55,7 @@ from relphot.repeat import (
 )
 from relphot.web.db import column_exists, get_ro_conn, get_rw_conn, resolve_ro_dsn
 from relphot.web.phase import fourier_model, phase_coverage
+from relphot.web.raw_api import router as raw_router
 from relphot.web.tile_lc import (
     envelope,
     individual_ratio_curves,
@@ -3311,6 +3312,7 @@ def plotly_js() -> FileResponse:
     return FileResponse(str(path), media_type="application/javascript")
 
 
+app.include_router(raw_router)
 app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
 

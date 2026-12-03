@@ -12,7 +12,9 @@ with too many look-alikes on the same night as auto-rejected;
 :mod:`relphot.db.families` scores pairs of repeated transit events of one object and
 forms candidate families with their allowed periods;
 :mod:`relphot.db.reprocess` works off the web's user-guided
-reprocess requests. Requires the ``db`` extra
+reprocess requests; :mod:`relphot.db.scan_raw` (with :mod:`relphot.db.raw_profiles`,
+:mod:`relphot.db.raw_status`, :mod:`relphot.db.raw_rules`) inventories the raw FITS files
+and links ``relphot.frame`` back to them. Requires the ``db`` extra
 (``pip install 'relphot[db]'``).
 """
 

@@ -58,7 +58,8 @@ def test_init_schema_creates_tables(test_conn) -> None:
         "transit_shape", "transit_match", "period_estimate",
         "night_tile", "tile_lc", "reference_member", "comparison_member",
         "repeat_link", "repeat_family", "repeat_family_member", "repeat_ephemeris",
-        "repeat_decision",
+        "repeat_decision", "raw_frame", "raw_header", "raw_rule", "raw_scan_dir",
+        "raw_night_summary",
     }
     with test_conn.cursor() as cur:
         cur.execute(
@@ -150,8 +151,8 @@ def test_migration_004_from_v3_maps_class_to_flags(test_conn) -> None:
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-    assert current_version(test_conn) == 16
+    assert init_schema(test_conn) == [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    assert current_version(test_conn) == 17
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -285,7 +286,7 @@ def test_migration_005_verify_status_backfill_and_check(test_conn) -> None:
             )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert init_schema(test_conn) == [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -308,7 +309,7 @@ def test_migration_007_night_zero_point_defaults_existing_nights_to_assumed(test
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert init_schema(test_conn) == [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 
     with test_conn.cursor() as cur:
         cur.execute("SELECT zp, zp_source FROM relphot.night")
@@ -335,7 +336,7 @@ def test_migration_008_night_zero_point_source_accepts_measured(test_conn) -> No
         cur.execute("UPDATE relphot.night SET zp_source = 'measured'")
     test_conn.rollback()
 
-    assert init_schema(test_conn) == [8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert init_schema(test_conn) == [8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -376,7 +377,7 @@ def test_migration_009_coincidence_columns_and_table_from_v8(test_conn) -> None:
         (det_id,) = cur.fetchone()
     test_conn.commit()
 
-    assert init_schema(test_conn) == [9, 10, 11, 12, 13, 14, 15, 16]
+    assert init_schema(test_conn) == [9, 10, 11, 12, 13, 14, 15, 16, 17]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -475,8 +476,8 @@ def test_migration_006_guided_reprocessing_schema_from_v5(test_conn) -> None:
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-    assert current_version(test_conn) == 16
+    assert init_schema(test_conn) == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    assert current_version(test_conn) == 17
 
     with test_conn.cursor() as cur:
         # existing rows: searches' detections, no inflation information, no new estimate info
@@ -570,7 +571,7 @@ def test_migration_006_user_night_review_from_v5_backfills_object_level_flags(te
                 )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert init_schema(test_conn) == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -799,7 +800,7 @@ def test_migration_010_loose_night_ids_from_v9(test_conn) -> None:
             (["a", "b"],),
         )
     test_conn.commit()
-    assert init_schema(test_conn) == [10, 11, 12, 13, 14, 15, 16]
+    assert init_schema(test_conn) == [10, 11, 12, 13, 14, 15, 16, 17]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -841,7 +842,7 @@ def test_migration_011_members_from_v10(test_conn) -> None:
         (obj_id,) = cur.fetchone()
     test_conn.commit()
 
-    assert init_schema(test_conn) == [11, 12, 13, 14, 15, 16]
+    assert init_schema(test_conn) == [11, 12, 13, 14, 15, 16, 17]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -994,8 +995,8 @@ def test_migration_011_members_from_v10(test_conn) -> None:
 def test_migration_012_repeat_events_from_v11(test_conn) -> None:
     _apply_up_to(test_conn, 11)
     test_conn.commit()
-    assert init_schema(test_conn) == [12, 13, 14, 15, 16]
-    assert current_version(test_conn) == 16
+    assert init_schema(test_conn) == [12, 13, 14, 15, 16, 17]
+    assert current_version(test_conn) == 17
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -1135,8 +1136,8 @@ def test_migration_013_supersede_from_v12(test_conn) -> None:
         det_ids = [row[0] for row in cur.fetchall()]
     test_conn.commit()
 
-    assert init_schema(test_conn) == [13, 14, 15, 16]
-    assert current_version(test_conn) == 16
+    assert init_schema(test_conn) == [13, 14, 15, 16, 17]
+    assert current_version(test_conn) == 17
 
     with test_conn.cursor() as cur:
         # no row is linked by the migration
@@ -1188,8 +1189,8 @@ def test_migration_014_edge_clip_columns_from_v13(test_conn) -> None:
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [14, 15, 16]
-    assert current_version(test_conn) == 16
+    assert init_schema(test_conn) == [14, 15, 16, 17]
+    assert current_version(test_conn) == 17
 
     with test_conn.cursor() as cur:
         # an existing shape row keeps its values; the new columns are NULL until re-analysed
@@ -1281,7 +1282,7 @@ def test_migration_015_var_verdict_and_events_agree_and_var_reviewed_at_from_v14
         (g_mn,) = cur.fetchone()
     test_conn.commit()
 
-    assert init_schema(test_conn) == [15, 16]
+    assert init_schema(test_conn) == [15, 16, 17]
 
     with test_conn.cursor() as cur:
         cur.execute("SELECT det_id, status FROM relphot.detection")
@@ -1330,3 +1331,38 @@ def test_migration_015_var_verdict_and_events_agree_and_var_reviewed_at_from_v14
             cur.execute("UPDATE relphot.object SET var_reviewed_at = now() WHERE obj_id = %s", (a,))
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 cur.execute("UPDATE relphot.object SET n_nights = 1 WHERE obj_id = %s", (a,))
+
+
+def test_migration_017_raw_inventory_from_v16(test_conn) -> None:
+    _apply_up_to(test_conn, 16)
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.night (telescope, night_date, label) "
+            "VALUES ('T80S', '2025-12-04', '20251204') RETURNING night_id"
+        )
+        (night_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.frame (night_id, frame_index, file_name) VALUES (%s, 0, 'a.fits')",
+            (night_id,),
+        )
+    test_conn.commit()
+
+    assert init_schema(test_conn) == [17]
+    assert current_version(test_conn) == 17
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT file_name, raw_id FROM relphot.frame")
+        assert cur.fetchall() == [("a.fits", None)]  # the new link column starts empty
+        cur.execute("SELECT count(*) FROM relphot.raw_night_summary")
+        assert cur.fetchone() == (0,)
+        # the web roles read the inventory and write nothing of it
+        for role in ("relphot_ro", "relphot_web"):
+            for table in ("raw_frame", "raw_header", "raw_rule", "raw_scan_dir",
+                          "raw_night_summary"):
+                cur.execute(
+                    "SELECT has_table_privilege(%s, %s, 'SELECT'), "
+                    "has_table_privilege(%s, %s, 'INSERT'), "
+                    "has_table_privilege(%s, %s, 'UPDATE'), "
+                    "has_table_privilege(%s, %s, 'DELETE')",
+                    (role, f"relphot.{table}") * 4,
+                )
+                assert cur.fetchone() == (True, False, False, False), (role, table)

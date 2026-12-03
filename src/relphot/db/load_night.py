@@ -58,6 +58,7 @@ from psycopg.types.json import Jsonb
 
 from relphot.config import DbSettings, Settings
 from relphot.db.refresh import refresh_objects
+from relphot.db.scan_raw import link_night
 from relphot.exceptions import NightLoadError
 from relphot.objflags import apply_night_verdict_to_events, events_of_night, night_verdict
 
@@ -1099,6 +1100,8 @@ def load_night(
     except Exception:
         conn.rollback()
         raise
+
+    link_night(conn, night_id)  # relphot.frame.raw_id; a no-op without the raw inventory
 
     return LoadReport(
         night_id=night_id,

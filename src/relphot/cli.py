@@ -1669,6 +1669,136 @@ def _run_db_reload_search(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _run_db_scan_raw(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+
+    try:
+        from relphot.db.raw_profiles import default_archives
+        from relphot.db.scan_raw import dry_run_scan, renormalise, scan_raw
+    except ImportError:
+        logger.error("the 'db' extra is required: pip install 'relphot[db]'")
+        return 1
+
+    available = default_archives(args.root)
+    names = args.archive or list(available)
+    unknown = [n for n in names if n not in available]
+    if unknown:
+        logger.error("unknown archive(s) %s; known: %s", ", ".join(unknown), ", ".join(available))
+        return 1
+    archives = [available[n] for n in names]
+
+    if args.dry_run:
+        reports = dry_run_scan(archives, nights=args.night, workers=args.workers)
+        _print_raw_scan(reports)
+        return 0
+
+    try:
+        from relphot.db import connect
+
+        conn = connect(args.dsn)
+    except (ImportError, RelphotError):
+        logger.exception("failed to connect to the database")
+        return 1
+    try:
+        if args.renormalise:
+            print(f"renormalised {renormalise(conn, archives)} frames from their stored headers")
+            return 0
+        report = scan_raw(
+            conn, archives, nights=args.night, force=args.force, workers=args.workers,
+            link=not args.no_link,
+        )
+    finally:
+        conn.close()
+    _print_raw_scan(report.nights)
+    print(f"status rows changed: {report.n_status_changed}")
+    if report.link is not None:
+        print(
+            f"relphot.frame linked to raw: {report.link.linked} linked, "
+            f"{report.link.unlinked} unlinked {report.link.examples}"
+        )
+    return 0
+
+
+def _print_raw_scan(nights: list) -> None:
+    for n in nights:
+        counts = " ".join(f"{k}={v}" for k, v in sorted(n.statuses.items()))
+        marker = f" UNUSABLE.txt: {n.marker[:60]}" if n.marker else ""
+        print(
+            f"{n.archive} {n.night_label}: files={n.n_files} new={n.n_new} changed={n.n_changed} "
+            f"vanished={n.n_vanished} headers_read={n.n_read} reduced_dir={n.has_reduced_dir} "
+            f"{counts}{marker}"
+        )
+    totals: dict[str, list[int]] = {}
+    for n in nights:
+        entry = totals.setdefault(n.archive, [0, 0])
+        entry[0] += n.n_files
+        entry[1] += 1
+    for archive, (n_files, n_nights) in totals.items():
+        print(f"{archive}: {n_files} files in {n_nights} nights")
+
+
+def _run_db_raw_rule(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+
+    try:
+        from datetime import datetime
+
+        from relphot.db import connect
+        from relphot.db.raw_rules import add_rule, list_rules, remove_rule
+        from relphot.db.raw_status import Rule
+        from relphot.db.scan_raw import recompute_status
+    except ImportError:
+        logger.error("the 'db' extra is required: pip install 'relphot[db]'")
+        return 1
+
+    try:
+        conn = connect(args.dsn)
+    except RelphotError:
+        logger.exception("failed to connect to the database")
+        return 1
+    try:
+        if args.raw_rule_command == "list":
+            for rule in list_rules(conn):
+                print(
+                    f"{rule.rule_id}\t{'on' if rule.active else 'off'}\t{rule.source}\t"
+                    f"{rule.archive}\tnight={rule.night_label}\tobject={rule.object}\t"
+                    f"type={rule.frame_type}\tfrom={rule.date_obs_from}\tto={rule.date_obs_to}\t"
+                    f"{rule.reason}\t{rule.note}"
+                )
+            return 0
+        if args.raw_rule_command == "rm":
+            if not remove_rule(conn, args.rule_id):
+                logger.error("no rule %d", args.rule_id)
+                return 1
+            changed = recompute_status(conn)
+            print(f"removed rule {args.rule_id}; {changed} frame statuses changed")
+            return 0
+        try:
+            rule = Rule(
+                rule_id=None, archive=args.archive, night_label=args.night, object=args.object,
+                frame_type=args.frame_type,
+                date_obs_from=None if args.after is None else datetime.fromisoformat(args.after),
+                date_obs_to=None if args.before is None else datetime.fromisoformat(args.before),
+                reason=args.reason, note=args.note,
+            )
+            rule_id = add_rule(conn, rule)
+        except (ValueError, RelphotError) as exc:
+            logger.error("cannot add the rule: %s", exc)
+            return 1
+        changed = recompute_status(conn, args.archive)
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM relphot.raw_frame WHERE rule_id = %s", (rule_id,))
+            (n_excluded,) = cur.fetchone()
+        print(f"added rule {rule_id}: {n_excluded} frames excluded, {changed} statuses changed")
+    finally:
+        conn.close()
+    return 0
+
+
 def _run_db_load_members(args: argparse.Namespace) -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -2278,6 +2408,88 @@ def build_parser() -> argparse.ArgumentParser:
         help="TOML settings file (settings.db drives the object-flag refresh)",
     )
     db_reload_search.set_defaults(func=_run_db_reload_search)
+
+    db_scan_raw = db_subparsers.add_parser(
+        "scan-raw",
+        help=(
+            "inventory the raw FITS files of the archives (headers, pipeline evidence, status) "
+            "into relphot.raw_frame and link relphot.frame to them"
+        ),
+    )
+    db_scan_raw.add_argument(
+        "--archive", action="append", default=None, metavar="NAME",
+        help="archive to scan (repeatable; default: all of T80S, ROBO43)",
+    )
+    db_scan_raw.add_argument(
+        "--night", action="append", default=None, metavar="LABEL",
+        help="only this raw night directory (repeatable; default: every night)",
+    )
+    db_scan_raw.add_argument(
+        "--root", type=Path, default=Path("/mnt/sto01"),
+        help="data root holding <ARCHIVE>/raw and <ARCHIVE>/reduced (default: /mnt/sto01)",
+    )
+    db_scan_raw.add_argument(
+        "--force", action="store_true",
+        help="re-read every header and every status file, not only the changed ones",
+    )
+    db_scan_raw.add_argument(
+        "--renormalise", action="store_true",
+        help="re-derive the core columns from the stored headers (no raw file is read)",
+    )
+    db_scan_raw.add_argument(
+        "--no-link", action="store_true", help="do not link relphot.frame.raw_id afterwards"
+    )
+    db_scan_raw.add_argument(
+        "--dry-run", action="store_true",
+        help="scan in memory and print the per-night status counts; no database is used",
+    )
+    db_scan_raw.add_argument(
+        "--workers", type=int, default=8, help="header-reading threads (default: 8)"
+    )
+    db_scan_raw.add_argument(
+        "--dsn", default=None,
+        help="PostgreSQL DSN (default: RELPHOT_DB_DSN or ~/.config/relphot/relphotdb.env)",
+    )
+    db_scan_raw.set_defaults(func=_run_db_scan_raw)
+
+    db_raw_rule = db_subparsers.add_parser(
+        "raw-rule",
+        help="manage the dispositions that explain why raw science frames were not processed",
+    )
+    raw_rule_sub = db_raw_rule.add_subparsers(dest="raw_rule_command", required=True)
+    rr_add = raw_rule_sub.add_parser("add", help="add a rule (and recompute the frame statuses)")
+    rr_add.add_argument("--archive", required=True, help="archive, e.g. T80S")
+    rr_add.add_argument("--night", default=None, help="raw night directory (default: every night)")
+    rr_add.add_argument("--object", default=None, help="OBJECT / field name, e.g. MC0092")
+    rr_add.add_argument(
+        "--frame-type", default=None,
+        help="frame type the rule covers (default: science frames only)",
+    )
+    rr_add.add_argument(
+        "--before", default=None, metavar="ISO_UTC",
+        help="only frames observed before this UTC time, e.g. 2026-01-20T03:00:00Z",
+    )
+    rr_add.add_argument(
+        "--after", default=None, metavar="ISO_UTC",
+        help="only frames observed at or after this UTC time",
+    )
+    rr_add.add_argument(
+        "--reason", required=True,
+        choices=[
+            "night_unusable", "field_unusable", "block_skipped", "too_sparse",
+            "too_bad_quality", "other",
+        ],
+    )
+    rr_add.add_argument("--note", required=True, help="the reason in words")
+    rr_list = raw_rule_sub.add_parser("list", help="list all rules")
+    rr_rm = raw_rule_sub.add_parser("rm", help="delete a rule (and recompute the frame statuses)")
+    rr_rm.add_argument("rule_id", type=int)
+    for rr_parser in (rr_add, rr_list, rr_rm):
+        rr_parser.add_argument(
+            "--dsn", default=None,
+            help="PostgreSQL DSN (default: RELPHOT_DB_DSN or ~/.config/relphot/relphotdb.env)",
+        )
+        rr_parser.set_defaults(func=_run_db_raw_rule)
 
     db_load_members = db_subparsers.add_parser(
         "load-members", help="load reference and comparison members for a night"
