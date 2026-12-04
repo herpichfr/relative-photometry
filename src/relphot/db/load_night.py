@@ -1032,19 +1032,22 @@ def load_night(
                     ) as copy:
                         for r in gaia_rows:
                             copy.write_row(r)
+                    # a non-NULL incoming value overwrites a differing stored one (the Gaia match
+                    # is proper-motion corrected since 2026-12); a NULL one never clears it
                     cur.execute(
                         """
                         UPDATE relphot.object o SET gaia_id = t.gaia_id
                         FROM tmp_gaia t
-                        WHERE o.obj_id = t.obj_id AND o.gaia_id IS NULL AND t.gaia_id IS NOT NULL
+                        WHERE o.obj_id = t.obj_id AND t.gaia_id IS NOT NULL
+                            AND o.gaia_id IS DISTINCT FROM t.gaia_id
                         """
                     )
                     cur.execute(
                         """
                         UPDATE relphot.object o SET neighbour_sep_arcsec = t.neighbour_sep_arcsec
                         FROM tmp_gaia t
-                        WHERE o.obj_id = t.obj_id AND o.neighbour_sep_arcsec IS NULL
-                            AND t.neighbour_sep_arcsec IS NOT NULL
+                        WHERE o.obj_id = t.obj_id AND t.neighbour_sep_arcsec IS NOT NULL
+                            AND o.neighbour_sep_arcsec IS DISTINCT FROM t.neighbour_sep_arcsec
                         """
                     )
 

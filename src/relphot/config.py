@@ -947,6 +947,10 @@ class SearchSettings:
     known_variable_match_radius_arcsec: float = 2.0
     known_planet_match_radius_arcsec: float = 5.0
     gaia_catalog: str = "I/355/gaiadr3"
+    #: Reference epoch (Julian year) of the ``gaia_catalog`` positions (Gaia DR3: J2016.0). The
+    #: Gaia proper motions are applied from it to the night's mean observation epoch before the
+    #: Gaia match (relphot.catalogs.compute_neighbour_dilution).
+    gaia_ref_epoch_jyear: float = 2016.0
     cache_dir: str = "~/.cache/relphot/search"
     #: Catalogue variability-type substrings (case-insensitive, matched
     #: against each ``|``-separated token of the catalogue's own type

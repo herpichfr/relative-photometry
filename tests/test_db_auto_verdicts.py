@@ -710,6 +710,40 @@ def test_reload_search_upserts_catalog_matches_and_gaia_ids_and_keeps_vetted_eve
     assert _vetted_rows() == before  # the CONFIRMED event is identical, same det_id and columns
 
 
+def test_reload_search_overwrites_a_differing_gaia_id_and_never_clears_with_null(
+    test_conn, tmp_path,
+) -> None:
+    root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
+    _write_night1(root)
+    load_night(test_conn, root, settings=_SETTINGS)
+    obj = _star_objs(test_conn)[0]
+
+    def stored() -> tuple:
+        with test_conn.cursor() as cur:
+            cur.execute(
+                "SELECT gaia_id, neighbour_sep_arcsec FROM relphot.object WHERE obj_id = %s",
+                (obj,),
+            )
+            return cur.fetchone()
+
+    def reload(gaia_id: str, sep: float) -> None:
+        def edit(sm) -> None:
+            sm.loc[0, "gaia_id"] = gaia_id
+            sm.loc[0, "neighbour_sep_arcsec"] = sep
+
+        _edit_metrics(root, edit)
+        reload_search_detections(test_conn, root, settings=_SETTINGS)
+
+    reload("4000000000000000001", 3.0)
+    assert stored() == ("4000000000000000001", pytest.approx(3.0))
+    reload("4000000000000000002", 4.0)  # a differing non-NULL value overwrites both
+    assert stored() == ("4000000000000000002", pytest.approx(4.0))
+    reload("", 5.0)  # a NULL gaia_id never clears the stored one; the separation updates
+    assert stored() == ("4000000000000000002", pytest.approx(5.0))
+    reload("4000000000000000003", float("nan"))  # a NaN separation never clears the stored one
+    assert stored() == ("4000000000000000003", pytest.approx(5.0))
+
+
 def test_load_night_keeps_the_edge_clip_epochs_in_the_detection_extra(test_conn, tmp_path) -> None:
     root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
     _write_night1(root)
