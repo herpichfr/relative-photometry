@@ -96,8 +96,9 @@ class ReloadSearchReport:
 
 
 def _upsert_catalog_and_gaia(cur, df_sm, star_to_obj) -> tuple[int, int, set[int]]:
-    """Upsert ``catalog_match`` rows and fill ``object.gaia_id`` / ``neighbour_sep_arcsec`` from the
-    search metrics exactly as ``load-night`` does. Never deletes."""
+    """Upsert ``catalog_match`` rows and set ``object.gaia_id`` / ``neighbour_sep_arcsec`` from the
+    search metrics exactly as ``load-night`` does (a non-NULL value overwrites a differing stored
+    one, a NULL one never clears it). Never deletes."""
     if "known_variable_name" not in df_sm.columns or "gaia_id" not in df_sm.columns:
         return 0, 0, set()
 
@@ -166,15 +167,16 @@ def _upsert_catalog_and_gaia(cur, df_sm, star_to_obj) -> tuple[int, int, set[int
             """
             UPDATE relphot.object o SET gaia_id = t.gaia_id
             FROM tmp_gaia t
-            WHERE o.obj_id = t.obj_id AND o.gaia_id IS NULL AND t.gaia_id IS NOT NULL
+            WHERE o.obj_id = t.obj_id AND t.gaia_id IS NOT NULL
+                AND o.gaia_id IS DISTINCT FROM t.gaia_id
             """
         )
         cur.execute(
             """
             UPDATE relphot.object o SET neighbour_sep_arcsec = t.neighbour_sep_arcsec
             FROM tmp_gaia t
-            WHERE o.obj_id = t.obj_id AND o.neighbour_sep_arcsec IS NULL
-                AND t.neighbour_sep_arcsec IS NOT NULL
+            WHERE o.obj_id = t.obj_id AND t.neighbour_sep_arcsec IS NOT NULL
+                AND o.neighbour_sep_arcsec IS DISTINCT FROM t.neighbour_sep_arcsec
             """
         )
     return len(catalog_rows), len(gaia_rows), {row[0] for row in catalog_rows}

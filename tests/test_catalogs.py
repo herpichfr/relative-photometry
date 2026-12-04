@@ -8,6 +8,7 @@ from __future__ import annotations
 import sys
 import types
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import ClassVar
 
 import numpy as np
@@ -23,6 +24,7 @@ from relphot.catalogs import (
     is_disqualifying_variable_type,
     match_known_planets,
     match_known_variables,
+    propagate_gaia_positions,
 )
 from relphot.config import Settings
 from relphot.match import MatchedNight
@@ -157,6 +159,89 @@ def test_compute_neighbour_dilution_degrades_offline() -> None:
     assert not result.has_neighbour.any()
 
 
+def test_propagate_gaia_positions_applies_linear_proper_motion() -> None:
+    ra, dec = propagate_gaia_positions(
+        np.array([10.0, 10.0, 359.9999, 0.0001, 5.0, 5.0]),
+        np.array([60.0, 60.0, 0.0, 0.0, 89.9999, 5.0]),
+        np.array([1000.0, np.nan, 1.0e5, -1.0e5, 100.0, 50.0]),
+        np.array([-500.0, 300.0, 0.0, 0.0, 1.0e6, np.nan]),
+        2026.0, 2016.0,
+    )
+    # known displacement: 1000 mas/yr * 10 yr = 2.7778e-3 deg, divided by cos(60 deg) in RA
+    assert ra[0] == pytest.approx(10.0 + 1000.0 * 10.0 / 3.6e6 / 0.5, abs=1e-9)
+    assert dec[0] == pytest.approx(60.0 - 500.0 * 10.0 / 3.6e6, abs=1e-9)
+    # a non-finite proper motion in either component leaves the position unchanged
+    assert (ra[1], dec[1]) == (10.0, 60.0)
+    assert (ra[5], dec[5]) == (5.0, 5.0)
+    # RA wraps in both directions
+    assert ra[2] == pytest.approx(359.9999 + 1.0e5 * 10.0 / 3.6e6 - 360.0, abs=1e-9)
+    assert ra[3] == pytest.approx(0.0001 - 1.0e5 * 10.0 / 3.6e6 + 360.0, abs=1e-9)
+    assert np.all((ra >= 0.0) & (ra < 360.0))
+    # Dec is clipped at the pole and RA stays finite there
+    assert dec[4] == 90.0
+    assert np.isfinite(ra[4])
+    # zero time baseline: unchanged
+    ra0, dec0 = propagate_gaia_positions(
+        np.array([10.0]), np.array([60.0]), np.array([1000.0]), np.array([1000.0]), 2016.0, 2016.0
+    )
+    assert (ra0[0], dec0[0]) == (10.0, 60.0)
+
+
+_WD_ID = "5617205933369326592"
+_WD_COMPANION_ID = "5617205933363522560"
+
+
+def _wd_night(jd_utc: list[float]) -> MatchedNight:
+    """One star at the observed position of Gaia DR3 5617205933369326592 on 2021-10-17."""
+    night = _minimal_night(np.array([107.80927]), np.array([-25.302995]))
+    return replace(night, frame_meta=[SimpleNamespace(jd_utc=jd) for jd in jd_utc])
+
+
+def _wd_gaia_fetcher(with_pm: bool):
+    """The white dwarf and its common-proper-motion companion 1.44 arcsec away (J2016.0)."""
+    def fetcher(_ra_c, _dec_c, _radius_deg, _settings):
+        table = Table({
+            "ra_deg": [107.80948040098, 107.80903901589],
+            "dec_deg": [-25.30330236911, -25.30326598728],
+            "gaia_id": [_WD_ID, _WD_COMPANION_ID],
+            "gmag": [14.45, 17.34],
+        })
+        if with_pm:
+            table["pmra"] = [-110.059, -96.817]
+            table["pmdec"] = [197.798, 191.703]
+        return table
+
+    return fetcher
+
+
+def test_compute_neighbour_dilution_propagates_proper_motion_to_the_night_epoch(caplog) -> None:
+    night = _wd_night([2459504.80, 2459504.84])  # 2021-10-17 ~07:40 UT, J2021.79
+    with caplog.at_level("INFO", logger="relphot.catalogs"):
+        result = compute_neighbour_dilution(night, Settings(), fetcher=_wd_gaia_fetcher(True))
+    assert result.gaia_id[0] == _WD_ID
+    assert result.has_neighbour[0]
+    assert result.neighbour_sep_arcsec[0] == pytest.approx(1.4, abs=0.1)
+    assert "propagated from J2016.0 to J2021.79" in caplog.text
+    assert "2 of 2 sources with pm" in caplog.text
+
+
+def test_compute_neighbour_dilution_without_pm_columns_matches_at_j2016(caplog) -> None:
+    result = compute_neighbour_dilution(
+        _wd_night([2459504.82]), Settings(), fetcher=_wd_gaia_fetcher(False)
+    )
+    # the unpropagated answer: the companion lies nearer the star than the white dwarf's
+    # J2016.0 position
+    assert result.gaia_id[0] == _WD_COMPANION_ID
+    assert result.neighbour_sep_arcsec[0] == pytest.approx(1.44, abs=0.02)
+    assert "not propagated" in caplog.text
+
+
+def test_compute_neighbour_dilution_without_frame_times_matches_at_j2016(caplog) -> None:
+    result = compute_neighbour_dilution(_wd_night([]), Settings(), fetcher=_wd_gaia_fetcher(True))
+    assert result.gaia_id[0] == _WD_COMPANION_ID
+    assert "not propagated" in caplog.text
+
+
 def test_is_disqualifying_variable_type() -> None:
     settings = Settings()
     assert is_disqualifying_variable_type("EA|ESD", settings)
@@ -195,15 +280,17 @@ class _FakeVizier:
 
     instances: ClassVar[list] = []
     calls: ClassVar[list] = []
+    cache_flags: ClassVar[list] = []
     reply: ClassVar = None  # callable(call_index) -> list of tables, or an exception to raise
 
     def __init__(self, **kwargs) -> None:
         self.kwargs = kwargs
         _FakeVizier.instances.append(kwargs)
 
-    def query_region(self, centre, catalog=None, **geometry):
+    def query_region(self, centre, catalog=None, cache=True, **geometry):
         idx = len(_FakeVizier.calls)
         _FakeVizier.calls.append((centre, catalog, geometry))
+        _FakeVizier.cache_flags.append(cache)
         return _FakeVizier.reply(idx)
 
 
@@ -215,6 +302,8 @@ def _gaia_reply_table() -> Table:
             "DE_ICRS": [-70.9, -70.9, -71.0, -70.9],
             "Source": [1, 2, 3, 9],
             "Gmag": [15.0, 16.0, 17.0, 12.0],
+            "pmRA": np.ma.MaskedArray([1.0, 2.0, 3.0, 4.0], mask=[False, False, True, False]),
+            "pmDE": [-1.0, -2.0, -3.0, -4.0],
         }
     )
 
@@ -222,6 +311,7 @@ def _gaia_reply_table() -> Table:
 def _install_fake_vizier(monkeypatch, reply) -> None:
     _FakeVizier.instances = []
     _FakeVizier.calls = []
+    _FakeVizier.cache_flags = []
     _FakeVizier.reply = reply
     pkg = types.ModuleType("astroquery")
     mod = types.ModuleType("astroquery.vizier")
@@ -249,7 +339,17 @@ def test_fetch_gaia_neighbours_chunks_dedupes_and_uses_mirror(monkeypatch, tmp_p
         assert geometry["height"].to_value(u.deg) == pytest.approx(0.2 + 0.02)
     assert sorted(str(g) for g in result["gaia_id"]) == ["1", "2", "3"]
     assert len(result) == 3
-    assert len(list(tmp_path.glob("*.ecsv"))) == 1
+    assert {"pmRA", "pmDE"} <= set(_FakeVizier.instances[0]["columns"])
+    assert result["pmra"].dtype == np.float64
+    assert result["pmdec"].dtype == np.float64
+    pm = {
+        str(g): (a, d)
+        for g, a, d in zip(result["gaia_id"], result["pmra"], result["pmdec"], strict=True)
+    }
+    assert pm["2"] == (2.0, -2.0)
+    assert np.isnan(pm["3"][0])  # masked pmRA -> NaN
+    assert pm["3"][1] == -3.0
+    assert [p.name for p in tmp_path.glob("*.ecsv")] == ["gaia_dr3_pm_79.5000_-70.9000_0.2000.ecsv"]
 
 
 def test_fetch_gaia_neighbours_retries_a_failing_chunk(monkeypatch, tmp_path) -> None:
@@ -266,6 +366,7 @@ def test_fetch_gaia_neighbours_retries_a_failing_chunk(monkeypatch, tmp_path) ->
     first_centres = {(c.ra.deg, c.dec.deg) for c, _, _ in _FakeVizier.calls[:3]}
     assert len(first_centres) == 1
     assert len(result) == 3
+    assert _FakeVizier.cache_flags and not any(_FakeVizier.cache_flags)  # never astroquery-cached
 
 
 def test_fetch_gaia_neighbours_empty_reply_raises_and_is_not_cached(monkeypatch, tmp_path) -> None:
@@ -277,7 +378,7 @@ def test_fetch_gaia_neighbours_empty_reply_raises_and_is_not_cached(monkeypatch,
 
 
 def _write_cached_cone(tmp_path, ra_c: float, dec_c: float, radius_deg: float, rows: Table) -> None:
-    name = f"gaia_neighbours_{ra_c:.4f}_{dec_c:.4f}_{radius_deg:.4f}.ecsv"
+    name = f"gaia_dr3_pm_{ra_c:.4f}_{dec_c:.4f}_{radius_deg:.4f}.ecsv"
     rows.write(tmp_path / name, format="ascii.ecsv")
 
 
@@ -291,13 +392,15 @@ def test_superset_gaia_cache_is_cut_without_query(monkeypatch, tmp_path) -> None
         Table({
             "ra_deg": [80.05, 80.3, 80.05], "dec_deg": [-70.02, -70.02, -68.92],
             "gaia_id": ["1", "2", "3"], "gmag": [15.0, 16.0, 17.0],
+            "pmra": [1.0, 2.0, 3.0], "pmdec": [4.0, 5.0, 6.0],
         }),
     )
     result = fetch_gaia_neighbours(80.05, -70.02, 1.0, _gaia_settings(tmp_path))
 
     assert _FakeVizier.calls == []  # VizieR never queried
     assert sorted(str(g) for g in result["gaia_id"]) == ["1", "2"]
-    assert (tmp_path / "gaia_neighbours_80.0500_-70.0200_1.0000.ecsv").is_file()
+    assert sorted(float(v) for v in result["pmra"]) == [1.0, 2.0]
+    assert (tmp_path / "gaia_dr3_pm_80.0500_-70.0200_1.0000.ecsv").is_file()
 
 
 def test_superset_requires_containment(monkeypatch, tmp_path) -> None:
@@ -310,6 +413,19 @@ def test_superset_requires_containment(monkeypatch, tmp_path) -> None:
     )
     fetch_gaia_neighbours(80.05, -70.02, 1.0, _gaia_settings(tmp_path))
     assert len(_FakeVizier.calls) > 0
+
+
+def test_old_gaia_neighbours_cache_without_pm_is_never_read(monkeypatch, tmp_path) -> None:
+    _install_fake_vizier(monkeypatch, lambda _i: [_gaia_reply_table()])
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    old = Table({"ra_deg": [80.05], "dec_deg": [-70.02], "gaia_id": ["1"], "gmag": [15.0]})
+    # the exact key and a containing cone, both under the pre-proper-motion tag
+    old.write(tmp_path / "gaia_neighbours_80.0500_-70.0200_1.0000.ecsv", format="ascii.ecsv")
+    old.write(tmp_path / "gaia_neighbours_80.0000_-70.0000_1.2000.ecsv", format="ascii.ecsv")
+    result = fetch_gaia_neighbours(80.05, -70.02, 1.0, _gaia_settings(tmp_path))
+    assert len(_FakeVizier.calls) > 0  # VizieR queried: neither old file was used
+    assert "pmra" in result.colnames
+    assert (tmp_path / "gaia_dr3_pm_80.0500_-70.0200_1.0000.ecsv").is_file()
 
 
 def test_empty_box_reply_is_retried(monkeypatch, tmp_path) -> None:
@@ -345,6 +461,8 @@ def _box_rows(box, n: int, seed: int) -> Table:
         "DE_ICRS": dec_b + rng.uniform(-half, half, n),
         "Source": np.arange(n) + seed * 100000,
         "Gmag": np.full(n, 15.0),
+        "pmRA": rng.uniform(-100.0, 100.0, n),
+        "pmDE": rng.uniform(-100.0, 100.0, n),
     })
 
 
