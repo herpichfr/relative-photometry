@@ -559,9 +559,19 @@ def test_save_tie_report_and_tables(tmp_path) -> None:
     assert len(floor_rows) == 2 * tie.coef.shape[1] * settings.floor_n_bins
     assert "mag_centre" in floor_rows[0]
 
-    stars_path, lc_path = save_multinight_tables(tmp_path / "mn", xmatch, tie, mlc, "auto")
+    # default: the long-format light-curve table is not built or written
+    stars_default, lc_default = save_multinight_tables(
+        tmp_path / "mn_default", xmatch, tie, mlc, "auto"
+    )
+    assert stars_default.is_file()
+    assert lc_default is None
+    assert not list(tmp_path.glob("mn_default_lightcurves.*"))
+
+    stars_path, lc_path = save_multinight_tables(
+        tmp_path / "mn", xmatch, tie, mlc, "auto", write_lightcurves=True
+    )
     assert stars_path.is_file()
-    assert lc_path.is_file()
+    assert lc_path is not None and lc_path.is_file()
 
     from astropy.table import Table
 

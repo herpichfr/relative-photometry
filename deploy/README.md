@@ -135,6 +135,8 @@ relphot db load-multinight multinight/mn_<label> \
     --search-dir multinight/mn_<label>_search
 ```
 
+`relphot multinight` writes `<stem>.npz` (read by `multisearch` and `load-multinight`), `<stem>_stars.*`, `<stem>_tie.csv`, `<stem>_floor.csv` and a tie-diagnostics PNG. The long-format `<stem>_lightcurves.*` table (one row per star and frame; 166 M rows / 3.2 GB at 39 nights, and the memory peak of the tie) is no longer written by default because nothing reads it; pass `--lightcurves-table` to get it.
+
 `load-multinight` stores the `mn_run`/`tie` rows (per-night tied magnitudes, used by the web's "All nights" combined light curve) and, when `--search-dir` is given, the cross-night `internight`/`ls_periodic`/`bls`/`recurrent` detections from `multinight_search_metrics.parquet`.
 
 Finally, after any load:
