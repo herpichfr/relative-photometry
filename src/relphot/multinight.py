@@ -2044,9 +2044,17 @@ def _write_table(columns: dict, path: Path, fmt: str) -> Path:
 
 def save_multinight_tables(
     stem: Path | str, xmatch: NightCrossMatch, tie: NightTie, mlc: MultiNightLightCurves,
-    fmt: str = "auto",
-) -> tuple[Path, Path]:
-    """Write ``{stem}_stars.*`` (one row per star) and ``{stem}_lightcurves.*`` (long format)."""
+    fmt: str = "auto", write_lightcurves: bool = False,
+) -> tuple[Path, Path | None]:
+    """Write ``{stem}_stars.*`` (one row per star) and, if requested, ``{stem}_lightcurves.*``.
+
+    The long-format ``{stem}_lightcurves.*`` table is written only when
+    ``write_lightcurves`` is true. It has one row per finite (star, frame) pair
+    (166 M rows at 39 nights), building it is the memory peak of the tie, and
+    nothing downstream reads it (``multisearch`` and ``db load-multinight`` use
+    the ``.npz``). Returns ``(stars_path, lc_path)``; ``lc_path`` is ``None``
+    when the long-format table is not written.
+    """
     stem = Path(stem)
     n_global = xmatch.ra.shape[0]
 
@@ -2063,6 +2071,9 @@ def save_multinight_tables(
         star_columns[f"err_{label}"] = mlc.night_mean_err[n]
         star_columns[f"star_id_{label}"] = xmatch.index[n]
     stars_path = _write_table(star_columns, stem.with_name(f"{stem.name}_stars"), fmt)
+
+    if not write_lightcurves:
+        return stars_path, None
 
     aper_safe = np.where(mlc.aperture >= 0, mlc.aperture, 0)
     gi, fj = np.nonzero(np.isfinite(mlc.mag))

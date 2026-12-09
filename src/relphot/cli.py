@@ -1393,7 +1393,9 @@ def _run_multinight(args: argparse.Namespace) -> int:
     floor_csv = out_stem.with_name(f"{out_stem.name}_floor.csv")
     save_floor_report(floor_csv, tie)
 
-    stars_path, lc_path = save_multinight_tables(out_stem, xmatch, tie, mlc, args.format)
+    stars_path, lc_path = save_multinight_tables(
+        out_stem, xmatch, tie, mlc, args.format, write_lightcurves=args.lightcurves_table
+    )
 
     valid_aper = mlc.aperture[mlc.aperture >= 0]
     a_report = int(np.argmax(np.bincount(valid_aper))) if valid_aper.size else 0
@@ -1428,7 +1430,8 @@ def _run_multinight(args: argparse.Namespace) -> int:
     print(f"wrote {tie_csv}")
     print(f"wrote {floor_csv}")
     print(f"wrote {stars_path}")
-    print(f"wrote {lc_path}")
+    if lc_path is not None:
+        print(f"wrote {lc_path}")
     if plot_path is not None:
         print(f"wrote {plot_path}")
     return 0
@@ -2304,6 +2307,11 @@ def build_parser() -> argparse.ArgumentParser:
     multinight.add_argument(
         "--format", choices=["auto", "parquet", "fits"], default="auto",
         help="output table format (default: auto — parquet if pyarrow available, else fits)",
+    )
+    multinight.add_argument(
+        "--lightcurves-table", action="store_true",
+        help="also write the long-format {out}_lightcurves.* table (default: off; nothing "
+        "downstream reads it and it needs a lot of memory for many nights)",
     )
     multinight.add_argument(
         "--no-plot", action="store_true", help="skip the tie-diagnostics PNG",
