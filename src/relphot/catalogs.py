@@ -109,13 +109,22 @@ def _cache_path(cache_dir: Path, tag: str, ra_c: float, dec_c: float, radius_deg
 def _cached(
     cache_dir: Path, tag: str, ra_c: float, dec_c: float, radius_deg: float, fetch
 ) -> Table:
-    """Read-through ECSV cache around ``fetch()`` (a zero-argument callable)."""
+    """Read-through ECSV cache around ``fetch()`` (a zero-argument callable).
+
+    An empty result is never written, and a header-only cache file is a miss (re-queried): an
+    empty reply is far more often a mirror outage than a genuinely empty cone, and caching it
+    would make every later run of that field silently find nothing.
+    """
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = _cache_path(cache_dir, tag, ra_c, dec_c, radius_deg)
     if path.is_file():
-        return Table.read(path, format="ascii.ecsv")
+        cached = Table.read(path, format="ascii.ecsv")
+        if len(cached):
+            return cached
+        logger.info("ignoring empty cache file %s; re-querying", path.name)
     table = fetch()
-    table.write(path, format="ascii.ecsv", overwrite=True)
+    if len(table):
+        table.write(path, format="ascii.ecsv", overwrite=True)
     return table
 
 
@@ -172,18 +181,28 @@ def _query_vizier_detailed(
 
     vizier = Vizier(columns=["**"], row_limit=-1, **vizier_kwargs)
     centre = SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg)
-    result = vizier.query_region(centre, radius=radius_deg * u.deg, catalog=catalog)
+    # cache=False: astroquery would otherwise cache an empty mirror reply on disk and every later
+    # run would reread it; relphot keeps its own ECSV cache of the good, non-empty reply.
+    result = vizier.query_region(
+        centre, radius=radius_deg * u.deg, catalog=catalog, cache=False
+    )
 
-    empty = Table(
+    parts = []
+    if result is not None:
+        parts = [
+            t for table in result for t in [_standardise_variable_table(table)] if t is not None
+        ]
+    if parts:
+        return vstack(parts, metadata_conflicts="silent")
+    logger.warning(
+        "VizieR %s returned 0 rows within %.4f deg of (%.4f, %.4f); not cached "
+        "(mirror outage, or a genuinely empty cone)",
+        catalog, radius_deg, ra_c, dec_c,
+    )
+    return Table(
         names=[_RA_COL, _DEC_COL, "name", "var_type", "period_days"],
         dtype=[np.float64, np.float64, str, str, np.float64],
     )
-    if result is None or len(result) == 0:
-        return empty
-    parts = [t for table in result for t in [_standardise_variable_table(table)] if t is not None]
-    if not parts:
-        return empty
-    return vstack(parts, metadata_conflicts="silent")
 
 
 def fetch_known_variables_detailed(
@@ -299,14 +318,50 @@ def match_known_variables(
     return VariableMatchResult(matched, name, var_type, period)
 
 
+#: Columns requested from the NASA Exoplanet Archive ``toi`` table.
+_TOI_SELECT = "toi,pl_orbper,pl_trandep,ra,dec"
+
+
+def _toi_box_where(ra_c: float, dec_c: float, radius_deg: float) -> str:
+    """ADQL ``where`` clause for the dec/RA box enclosing the cone.
+
+    The RA half-width is ``asin(sin r / cos dec_c)`` (the exact RA extent of the cone), the
+    clause wraps through RA 0/360 with an ``or``, and the RA restriction is dropped when the
+    cone contains a pole. The box is a superset: the caller cuts the cone locally.
+    """
+    dec_lo = max(dec_c - radius_deg, -90.0)
+    dec_hi = min(dec_c + radius_deg, 90.0)
+    clauses = [f"dec >= {dec_lo:.6f}", f"dec <= {dec_hi:.6f}"]
+    sin_ratio = np.sin(np.radians(radius_deg)) / max(np.cos(np.radians(dec_c)), 1e-9)
+    if dec_c - radius_deg > -90.0 and dec_c + radius_deg < 90.0 and sin_ratio < 1.0:
+        half = float(np.degrees(np.arcsin(sin_ratio))) + 1e-6
+        ra_c = ra_c % 360.0
+        lo, hi = ra_c - half, ra_c + half
+        if lo >= 0.0 and hi <= 360.0:
+            clauses += [f"ra >= {lo:.6f}", f"ra <= {hi:.6f}"]
+        else:
+            clauses.append(f"(ra >= {lo % 360.0:.6f} or ra <= {hi % 360.0:.6f})")
+    return " and ".join(clauses)
+
+
 def _query_exoplanet_archive(
     table_name: str, ra_c: float, dec_c: float, radius_deg: float
 ) -> Table:
     from astroquery.ipac.nexsci.nasa_exoplanet_archive import NasaExoplanetArchive
 
-    result = NasaExoplanetArchive.query_region(
-        table=table_name, coordinates=f"{ra_c} {dec_c}", radius=f"{radius_deg} deg"
-    )
+    if table_name == "toi":
+        # query_region builds its cone on an HTM index column that the toi table lacks (the
+        # service answers ORA-00904: 'HTM20'), so query a dec/RA box and cut the cone locally.
+        result = NasaExoplanetArchive.query_criteria(
+            table="toi",
+            select=_TOI_SELECT,
+            where=_toi_box_where(ra_c, dec_c, radius_deg),
+            cache=False,
+        )
+    else:
+        result = NasaExoplanetArchive.query_region(
+            table=table_name, coordinates=f"{ra_c} {dec_c}", radius=f"{radius_deg} deg"
+        )
     out = Table()
     n = len(result) if result is not None else 0
     if n == 0:
@@ -323,6 +378,7 @@ def _query_exoplanet_archive(
         out["period_days"] = _safe_col(result, "pl_orbper", n)
         out["depth"] = _safe_col(result, "pl_trandep", n) / 1e6  # ppm -> fraction
         out["is_toi"] = np.ones(n, dtype=bool)
+        return _cut_cone(out, ra_c, dec_c, radius_deg)
     else:
         out["name"] = np.asarray(result["pl_name"], dtype=str)
         out["period_days"] = _safe_col(result, "pl_orbper", n)
