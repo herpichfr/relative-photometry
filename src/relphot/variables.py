@@ -145,16 +145,25 @@ def _query_vizier(
 
     vizier = Vizier(columns=["**"], row_limit=-1, **vizier_kwargs)
     centre = SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg)
-    result = vizier.query_region(centre, radius=radius_deg * u.deg, catalog=catalog)
+    # cache=False: astroquery would otherwise cache an empty mirror reply on disk and every later
+    # run would reread it; relphot keeps its own ECSV cache of the good, non-empty reply.
+    result = vizier.query_region(
+        centre, radius=radius_deg * u.deg, catalog=catalog, cache=False
+    )
 
-    empty = Table(names=[_RA_COL, _DEC_COL], dtype=[np.float64, np.float64])
-    if result is None or len(result) == 0:
-        return empty
-
-    parts = [t for table in result for t in [_standardise_radec(table, catalog)] if t is not None]
-    if not parts:
-        return empty
-    return vstack(parts, metadata_conflicts="silent")
+    parts = []
+    if result is not None:
+        parts = [
+            t for table in result for t in [_standardise_radec(table, catalog)] if t is not None
+        ]
+    if parts:
+        return vstack(parts, metadata_conflicts="silent")
+    logger.warning(
+        "VizieR %s returned 0 rows within %.4f deg of (%.4f, %.4f); not cached "
+        "(mirror outage, or a genuinely empty cone)",
+        catalog, radius_deg, ra_c, dec_c,
+    )
+    return Table(names=[_RA_COL, _DEC_COL], dtype=[np.float64, np.float64])
 
 
 def fetch_known_variables(
@@ -177,12 +186,21 @@ def fetch_known_variables(
     tables: list[Table] = []
     for catalog in catalogs:
         cache_path = _cache_path(cache_dir, catalog, ra_c, dec_c, radius_deg)
+        table = None
         if cache_path.is_file():
-            table = Table.read(cache_path, format="ascii.ecsv")
-            logger.info("%s: %d known variables (cached)", catalog, len(table))
-        else:
+            cached = Table.read(cache_path, format="ascii.ecsv")
+            if len(cached):
+                table = cached
+                logger.info("%s: %d known variables (cached)", catalog, len(table))
+            else:
+                # a header-only file is a cached outage, not an answer: re-query
+                logger.info(
+                    "%s: ignoring empty cache file %s; re-querying", catalog, cache_path.name
+                )
+        if table is None:
             table = _query_vizier(catalog, ra_c, dec_c, radius_deg, var_settings.vizier_kwargs())
-            table.write(cache_path, format="ascii.ecsv", overwrite=True)
+            if len(table):
+                table.write(cache_path, format="ascii.ecsv", overwrite=True)
             logger.info("%s: %d known variables (queried)", catalog, len(table))
         if len(table):
             tables.append(table)

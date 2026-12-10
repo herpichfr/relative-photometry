@@ -5,6 +5,8 @@ Every test injects a fake fetcher; none touches the network or requires astroque
 
 from __future__ import annotations
 
+import logging
+import re
 import sys
 import types
 from dataclasses import replace
@@ -18,9 +20,15 @@ from astropy.table import Table
 
 from relphot.catalogs import (
     _angular_sep_deg,
+    _cache_path,
+    _cached,
     _gaia_chunks,
+    _query_exoplanet_archive,
+    _toi_box_where,
     compute_neighbour_dilution,
     fetch_gaia_neighbours,
+    fetch_known_planets,
+    fetch_known_variables_detailed,
     is_disqualifying_variable_type,
     match_known_planets,
     match_known_variables,
@@ -520,3 +528,264 @@ def test_truncated_box_recovers(monkeypatch, tmp_path) -> None:
     assert len(low_queries) == 3
     assert len(result) > 200  # the recovered box contributes its full 200 rows
     assert len(list(tmp_path.glob("*.ecsv"))) == 1
+
+
+# --- never cache an empty / failed catalogue reply -------------------------------------------
+
+
+def _empty_radec() -> Table:
+    return Table(names=["ra_deg", "dec_deg"], dtype=[np.float64, np.float64])
+
+
+def test_cached_never_writes_an_empty_table(tmp_path) -> None:
+    table = _cached(tmp_path, "tag", 1.0, 2.0, 0.5, _empty_radec)
+    assert len(table) == 0
+    assert list(tmp_path.glob("*.ecsv")) == []
+
+
+def test_cached_writes_a_non_empty_table_and_serves_it(tmp_path) -> None:
+    calls = []
+
+    def fetch() -> Table:
+        calls.append(1)
+        return Table({"ra_deg": [1.0], "dec_deg": [2.0]})
+
+    assert len(_cached(tmp_path, "tag", 1.0, 2.0, 0.5, fetch)) == 1
+    assert len(_cached(tmp_path, "tag", 1.0, 2.0, 0.5, fetch)) == 1
+    assert len(calls) == 1
+    assert len(list(tmp_path.glob("*.ecsv"))) == 1
+
+
+def test_cached_header_only_file_is_a_miss(tmp_path) -> None:
+    path = _cache_path(tmp_path, "tag", 1.0, 2.0, 0.5)
+    _empty_radec().write(path, format="ascii.ecsv")
+    calls = []
+
+    def fetch() -> Table:
+        calls.append(1)
+        return Table({"ra_deg": [1.0], "dec_deg": [2.0]})
+
+    assert len(_cached(tmp_path, "tag", 1.0, 2.0, 0.5, fetch)) == 1
+    assert len(calls) == 1  # the empty file did not satisfy the lookup
+    assert len(_cached(tmp_path, "tag", 1.0, 2.0, 0.5, fetch)) == 1
+    assert len(calls) == 1  # ... and was replaced by the real answer
+
+
+def _variable_settings(tmp_path) -> Settings:
+    settings = Settings()
+    return replace(
+        settings,
+        search=replace(settings.search, cache_dir=str(tmp_path)),
+        variable=replace(settings.variable, catalogs=("B/vsx/vsx",), extra_catalogs=()),
+    )
+
+
+def _vsx_reply() -> Table:
+    return Table(
+        {"RAJ2000": [10.0], "DEJ2000": [-30.0], "Name": ["V1"], "Type": ["EA"], "Period": [1.5]}
+    )
+
+
+def test_known_variables_empty_reply_warns_and_is_not_cached(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    _install_fake_vizier(monkeypatch, lambda _i: [])
+    caplog.set_level(logging.WARNING)
+    settings = _variable_settings(tmp_path)
+
+    assert len(fetch_known_variables_detailed(10.0, -30.0, 0.2, settings)) == 0
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("B/vsx/vsx" in m and "10.0000" in m and "-30.0000" in m for m in warnings)
+    assert list(tmp_path.glob("*.ecsv")) == []
+
+    fetch_known_variables_detailed(10.0, -30.0, 0.2, settings)
+    assert len(_FakeVizier.calls) == 2  # the empty reply was not remembered
+    assert _FakeVizier.cache_flags == [False, False]  # astroquery's own disk cache is off
+
+
+def test_known_variables_non_empty_reply_is_cached(monkeypatch, tmp_path, caplog) -> None:
+    _install_fake_vizier(monkeypatch, lambda _i: [_vsx_reply()])
+    caplog.set_level(logging.WARNING)
+    settings = _variable_settings(tmp_path)
+
+    first = fetch_known_variables_detailed(10.0, -30.0, 0.2, settings)
+    second = fetch_known_variables_detailed(10.0, -30.0, 0.2, settings)
+    assert len(first) == 1
+    assert len(second) == 1
+    assert len(_FakeVizier.calls) == 1  # the second call was served from the ECSV cache
+    assert _FakeVizier.cache_flags == [False]
+    assert len(list(tmp_path.glob("*.ecsv"))) == 1
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_known_variables_header_only_cache_file_is_requeried(monkeypatch, tmp_path) -> None:
+    _install_fake_vizier(monkeypatch, lambda _i: [_vsx_reply()])
+    settings = _variable_settings(tmp_path)
+    stale = _cache_path(tmp_path, "varmeta_B/vsx/vsx", 10.0, -30.0, 0.2)
+    Table(
+        names=["ra_deg", "dec_deg", "name", "var_type", "period_days"],
+        dtype=[np.float64, np.float64, str, str, np.float64],
+    ).write(stale, format="ascii.ecsv")
+
+    assert len(fetch_known_variables_detailed(10.0, -30.0, 0.2, settings)) == 1
+    assert len(_FakeVizier.calls) == 1
+    assert len(Table.read(stale, format="ascii.ecsv")) == 1  # the stale file was replaced
+
+
+# --- NASA Exoplanet Archive: toi box query ---------------------------------------------------
+
+
+class _FakeArchive:
+    """Stands in for NasaExoplanetArchive; records the calls and returns canned tables."""
+
+    criteria_calls: ClassVar[list] = []
+    region_calls: ClassVar[list] = []
+    toi_reply: ClassVar = None
+    region_reply: ClassVar = None
+
+    @classmethod
+    def query_criteria(cls, **kwargs):
+        cls.criteria_calls.append(kwargs)
+        return cls.toi_reply
+
+    @classmethod
+    def query_region(cls, **kwargs):
+        cls.region_calls.append(kwargs)
+        return cls.region_reply
+
+
+def _install_fake_archive(monkeypatch, toi_reply, region_reply) -> None:
+    _FakeArchive.criteria_calls = []
+    _FakeArchive.region_calls = []
+    _FakeArchive.toi_reply = toi_reply
+    _FakeArchive.region_reply = region_reply
+    names = (
+        "astroquery",
+        "astroquery.ipac",
+        "astroquery.ipac.nexsci",
+        "astroquery.ipac.nexsci.nasa_exoplanet_archive",
+    )
+    for name in names:
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    sys.modules[names[-1]].NasaExoplanetArchive = _FakeArchive
+
+
+def _toi_reply() -> Table:
+    # row 0 is inside the 1.04 deg cone around (118.41, -51.23); row 1 is inside the enclosing
+    # dec/RA box but ~1.24 deg from the centre
+    return Table(
+        {
+            "toi": ["101.01", "102.01"],
+            "pl_orbper": [3.5, 7.0],
+            "pl_trandep": [2500.0, 900.0],
+            "ra": [118.5, 120.01],
+            "dec": [-51.2, -50.5],
+        }
+    )
+
+
+_PLANET_COLUMNS = ["ra_deg", "dec_deg", "name", "period_days", "depth", "is_toi"]
+
+
+def test_toi_query_uses_a_box_criteria_query_and_cuts_the_cone_locally(monkeypatch) -> None:
+    _install_fake_archive(monkeypatch, _toi_reply(), None)
+    result = _query_exoplanet_archive("toi", 118.41, -51.23, 1.04)
+
+    assert _FakeArchive.region_calls == []  # query_region needs an HTM column the toi table lacks
+    (call,) = _FakeArchive.criteria_calls
+    assert call["table"] == "toi"
+    assert call["cache"] is False
+    assert {"toi", "pl_orbper", "pl_trandep", "ra", "dec"} <= set(call["select"].split(","))
+    assert "dec >= -52.270000" in call["where"]
+    assert "dec <= -50.190000" in call["where"]
+    assert result.colnames == _PLANET_COLUMNS
+    assert result["name"].tolist() == ["TOI-101.01"]  # the box-corner row was cut
+    assert result["period_days"].tolist() == [3.5]
+    assert result["depth"][0] == pytest.approx(0.0025)  # ppm -> fraction
+    assert result["is_toi"].tolist() == [True]
+
+
+def test_toi_query_empty_reply_gives_the_empty_planet_table(monkeypatch) -> None:
+    empty = Table(
+        names=["toi", "pl_orbper", "pl_trandep", "ra", "dec"],
+        dtype=[str, np.float64, np.float64, np.float64, np.float64],
+    )
+    _install_fake_archive(monkeypatch, empty, None)
+    result = _query_exoplanet_archive("toi", 118.41, -51.23, 1.04)
+    assert len(result) == 0
+    assert result.colnames == _PLANET_COLUMNS
+
+
+def test_pscomppars_query_still_uses_query_region(monkeypatch) -> None:
+    region = Table(
+        {
+            "ra": [10.0], "dec": [-30.0], "pl_name": ["X b"], "pl_orbper": [3.0],
+            "pl_rade": [10.0], "st_rad": [1.0],
+        }
+    )
+    _install_fake_archive(monkeypatch, None, region)
+    result = _query_exoplanet_archive("pscomppars", 10.0, -30.0, 0.5)
+
+    assert _FakeArchive.criteria_calls == []
+    assert _FakeArchive.region_calls == [
+        {"table": "pscomppars", "coordinates": "10.0 -30.0", "radius": "0.5 deg"}
+    ]
+    assert result.colnames == _PLANET_COLUMNS
+    assert result["name"].tolist() == ["X b"]
+    assert result["is_toi"].tolist() == [False]
+
+
+def test_fetch_known_planets_does_not_cache_empty_cones_and_does_not_warn(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    empty_toi = _toi_reply()[:0]
+    _install_fake_archive(monkeypatch, empty_toi, Table())
+    caplog.set_level(logging.WARNING)
+    settings = _variable_settings(tmp_path)
+
+    assert len(fetch_known_planets(118.41, -51.23, 1.04, settings)) == 0
+    assert list(tmp_path.glob("*.ecsv")) == []
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]  # empty is normal
+
+
+def test_fetch_known_planets_caches_a_non_empty_toi_cone(monkeypatch, tmp_path) -> None:
+    _install_fake_archive(monkeypatch, _toi_reply(), Table())
+    settings = _variable_settings(tmp_path)
+
+    first = fetch_known_planets(118.41, -51.23, 1.04, settings)
+    second = fetch_known_planets(118.41, -51.23, 1.04, settings)
+    assert first["name"].tolist() == second["name"].tolist() == ["TOI-101.01"]
+    assert len(_FakeArchive.criteria_calls) == 1  # toi served from the cache the second time
+    assert len(_FakeArchive.region_calls) == 2  # the empty pscomppars cone is re-queried
+    assert [p.name for p in tmp_path.glob("*.ecsv")] == [
+        "planets_toi_118.4100_-51.2300_1.0400.ecsv"
+    ]
+
+
+def _ra_bounds(where: str) -> list[float]:
+    return [float(v) for v in re.findall(r"ra\s*[<>]=\s*([0-9.]+)", where)]
+
+
+def test_toi_box_where_widens_ra_by_the_cone_extent() -> None:
+    where = _toi_box_where(118.41, -51.23, 1.04)
+    half = np.degrees(np.arcsin(np.sin(np.radians(1.04)) / np.cos(np.radians(-51.23))))
+    assert half > 1.04 / np.cos(np.radians(51.23)) * 0.99  # ~1.66 deg, not 1.04
+    lo, hi = _ra_bounds(where)
+    assert lo == pytest.approx(118.41 - half, abs=1e-4)
+    assert hi == pytest.approx(118.41 + half, abs=1e-4)
+    assert " or " not in where
+
+
+def test_toi_box_where_wraps_through_ra_zero() -> None:
+    where = _toi_box_where(0.5, 10.0, 2.0)
+    assert "(ra >= " in where
+    assert " or ra <= " in where
+    lo, hi = _ra_bounds(where)
+    assert lo > 300.0
+    assert hi < 10.0
+
+
+def test_toi_box_where_drops_the_ra_clause_at_a_pole() -> None:
+    where = _toi_box_where(10.0, 89.5, 1.0)
+    assert "ra " not in where
+    assert "dec <= 90.000000" in where
