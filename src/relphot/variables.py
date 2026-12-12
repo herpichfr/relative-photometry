@@ -25,9 +25,12 @@ transit-safety constraint to protect. A frame flagged by
 so a shared instrumental glitch is never credited as genuine variability. A candidate
 whose light curve tracks the local PSF width of its core tile (:func:`tile_seeing`, per tile
 and per frame, from the frame's PSFEx model; the per-frame :func:`frame_seeing` is the
-fallback) is refit with its best-fit linear seeing term removed and dropped if the residual
-no longer passes, so a point-PSF flux that grows with the PSF width on a blended source is
-not credited either.
+fallback) is first fitted with a constant, a linear time term and a seeing term: when the
+seeing coefficient is not significant (a monotonic seeing drift makes any ramp-like variable
+correlate with the seeing) the star is released and keeps its verdict. Otherwise it is refit
+with the best-fit seeing term of a constant + seeing fit (no time term) removed and dropped if
+the residual no longer passes, so a point-PSF flux that grows with the PSF width on a blended
+source is not credited either.
 """
 
 from __future__ import annotations
@@ -293,9 +296,14 @@ class StarVariabilityResult:
     variable. ``seeing_corr`` is the Pearson correlation of a (still) candidate's
     light curve with the local PSF width of its core tile over the night, per frame
     (:func:`tile_seeing`; NaN when not computed); ``seeing_excluded``
-    marks a star correlated at ``|r| >= search.seeing_corr_threshold`` whose residual,
-    with the best-fit linear seeing term removed, no longer passes -- it is not
-    credited as variable. ``variable_candidate``/``variable_class`` are the final call.
+    marks a star correlated at ``|r| >= search.seeing_corr_threshold`` whose seeing
+    coefficient is significant (``>= search.seeing_min_sigma`` standard errors, in a fit of
+    constant + linear time + seeing, the error scaled by the square root of the reduced
+    chi-squared where that exceeds 1) and whose residual, with the best-fit seeing term of a
+    constant + seeing fit (no time term) removed, no longer passes -- it is not credited as
+    variable. A correlated star whose seeing coefficient is not significant is released: it
+    keeps its verdict.
+    ``variable_candidate``/``variable_class`` are the final call.
     """
 
     searched: np.ndarray
@@ -639,6 +647,34 @@ def tile_seeing(night: MatchedNight, tilemap: TileMap, photometry: str) -> np.nd
     return seeing
 
 
+def _seeing_coefficient(
+    t: np.ndarray, s: np.ndarray, y: np.ndarray, err: np.ndarray
+) -> tuple[float, float, np.ndarray]:
+    """Significance of a light curve's seeing coefficient, in a constant + time + seeing fit.
+
+    Weighted (``1/err``) least squares of ``y = a + b t + c (s - mean s)``; the time term keeps
+    a ramp from being credited to a seeing that drifts monotonically. Returns ``(c, sigma_c,
+    s - mean s)``. ``sigma_c`` is the formal error scaled by ``sqrt(max(1, chi2_reduced))``,
+    because light-curve errors are often underestimated and a real variable leaves a residual
+    larger than they say; it is ``inf`` when the fit is degenerate (the seeing is a linear
+    function of time).
+    """
+    s_c = s - s.mean()
+    span = float(np.ptp(t))
+    t_c = (t - t.mean()) / span if span > 0 else np.zeros_like(s_c)
+    sw = 1.0 / err
+    design = np.column_stack([np.ones_like(s_c), t_c, s_c]) * sw[:, None]
+    yw = y * sw
+    beta = np.linalg.lstsq(design, yw, rcond=None)[0]
+    dof = s_c.size - 3
+    chi2_red = float(np.sum((yw - design @ beta) ** 2) / dof) if dof > 0 else 1.0
+    try:
+        sigma = float(np.sqrt(np.linalg.inv(design.T @ design)[2, 2]))
+    except np.linalg.LinAlgError:
+        sigma = float("inf")
+    return float(beta[2]), sigma * float(np.sqrt(max(1.0, chi2_red))), s_c
+
+
 def compute_star_variability(
     night: MatchedNight,
     tilemap: TileMap,
@@ -798,12 +834,16 @@ def compute_star_variability(
             systematic_excluded[i] = True
             variable_candidate[i] = False
 
-    # A candidate that tracks the PSF width (of its core tile, when ``seeing`` is per tile) is
-    # retested on its residual after the best-fit linear seeing term is removed (same gates as
-    # above); one that no longer passes was only the PSF-width dependence of a point-PSF flux,
-    # not variability.
+    # A candidate that tracks the PSF width (of its core tile, when ``seeing`` is per tile) has
+    # its seeing coefficient fitted together with a linear time term (a ramp-like variable
+    # correlates with a seeing that drifts monotonically, and a seeing-only fit would absorb the
+    # ramp). If the coefficient is not significant the star is released. Otherwise it is
+    # retested on its residual after the best-fit seeing term of a constant + seeing fit (no
+    # time term) is removed (same gates as above); one that no longer passes was only the
+    # PSF-width dependence of a point-PSF flux, not variability.
     seeing_corr = np.full(n_stars, np.nan)
     seeing_excluded = np.zeros(n_stars, dtype=bool)
+    n_seeing_released = 0
     if seeing is not None and search.seeing_guard:
         seeing = np.asarray(seeing, dtype=np.float64)
         if seeing.shape not in ((night.n_frames,), (tilemap.n_tiles, night.n_frames)):
@@ -830,7 +870,10 @@ def compute_star_variability(
             seeing_corr[i] = float(np.corrcoef(y_f, s_f)[0, 1])
             if not abs(seeing_corr[i]) >= search.seeing_corr_threshold:
                 continue
-            s_c = s_f - s_f.mean()
+            c_seeing, sigma_seeing, s_c = _seeing_coefficient(t_g[fin], s_f, y_f, err_f)
+            if not abs(c_seeing) >= search.seeing_min_sigma * sigma_seeing:
+                n_seeing_released += 1
+                continue
             sw = 1.0 / err_f
             design = np.column_stack([np.ones_like(s_c), s_c])
             beta = np.linalg.lstsq(design * sw[:, None], y_f * sw, rcond=None)[0]
@@ -873,8 +916,10 @@ def compute_star_variability(
     )
     if seeing is not None and search.seeing_guard:
         logger.info(
-            "variability: %d candidates dropped as PSF-width-correlated (|r| >= %.2f)",
-            int(seeing_excluded.sum()), search.seeing_corr_threshold,
+            "variability: %d candidates dropped as PSF-width-correlated (|r| >= %.2f), "
+            "%d released (seeing term < %.1f sigma)",
+            int(seeing_excluded.sum()), search.seeing_corr_threshold, n_seeing_released,
+            search.seeing_min_sigma,
         )
 
     return StarVariabilityResult(
