@@ -236,6 +236,63 @@ def test_variable_partly_correlated_with_seeing_stays_candidate() -> None:
     assert result.variable_candidate[target]
 
 
+def _drift_seeing(bjd: np.ndarray, rng: np.random.Generator, jitter: float = 0.15) -> np.ndarray:
+    """Monotonic seeing drift (3.6 -> 2.8 px over the night) plus frame-to-frame jitter."""
+    x = (bjd - bjd[0]) / (bjd[-1] - bjd[0])
+    return 3.6 - 0.8 * x + jitter * rng.standard_normal(bjd.size)
+
+
+def _drift_scenario(target_extra, seed: int):
+    n_stars, n_comp, target = 100, 80, 99
+    night, tilemap, lc, lc_err, epoch_ok, frame_kept, star_best_aper, bjd, mag = _scenario(
+        n_stars=n_stars, seed=seed
+    )
+    seeing = _drift_seeing(bjd, np.random.default_rng(seed + 100))
+    x = (bjd - bjd[0]) / (bjd[-1] - bjd[0])
+    lc[target, :, 0] += target_extra(x, seeing)
+    mask = np.zeros((n_stars, 1), dtype=bool)
+    mask[:n_comp, 0] = True
+    args = (night, tilemap, lc, lc_err, epoch_ok, frame_kept, star_best_aper, mask, mag)
+    return args, seeing, target
+
+
+def test_ramp_variable_with_monotonic_seeing_released(caplog) -> None:
+    """A ramp tracks a monotonically drifting seeing (|r| high) but not through the seeing term."""
+    args, seeing, target = _drift_scenario(lambda x, _s: 0.1 * (x - 0.5), seed=31)
+    base = _run(*args)
+    assert base.variable_candidate[target]
+
+    with caplog.at_level("INFO", logger="relphot.variables"):
+        guarded = _run(*args, seeing=seeing)
+    assert abs(guarded.seeing_corr[target]) >= Settings().search.seeing_corr_threshold
+    assert not guarded.seeing_excluded[target]
+    assert guarded.variable_candidate[target]
+    assert guarded.variable_class[target] != "none"
+    assert "1 released" in caplog.text
+
+
+def test_linear_in_seeing_star_excluded_with_drifting_seeing() -> None:
+    """Flux linear in a drifting seeing (plus noise) has a significant seeing term: dropped."""
+    args, seeing, target = _drift_scenario(lambda _x, s: 0.1 * (s - s.mean()), seed=32)
+    base = _run(*args)
+    assert base.variable_candidate[target]
+
+    guarded = _run(*args, seeing=seeing)
+    assert abs(guarded.seeing_corr[target]) >= Settings().search.seeing_corr_threshold
+    assert guarded.seeing_excluded[target]
+    assert not guarded.variable_candidate[target]
+    assert guarded.variable_class[target] == "none"
+
+
+def test_seeing_min_sigma_zero_retests_every_correlated_star() -> None:
+    """With ``seeing_min_sigma = 0`` nothing is released: the seeing term is always removed."""
+    args, seeing, target = _drift_scenario(lambda x, _s: 0.1 * (x - 0.5), seed=31)
+    result = _run(*args, seeing=seeing, settings=_settings_with(seeing_min_sigma=0.0))
+    assert abs(result.seeing_corr[target]) >= Settings().search.seeing_corr_threshold
+    # the retest still removes only the seeing term, so the ramp itself keeps it a candidate
+    assert result.variable_candidate[target]
+
+
 def test_seeing_with_too_few_finite_frames_skips_guard() -> None:
     args, seeing, target = _seeing_scenario(
         lambda _bjd, s: 0.1 * (s - s.mean()), seeing_smooth=True, seed=21

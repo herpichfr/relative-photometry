@@ -931,14 +931,21 @@ class SearchSettings:
     #: light curve correlates with the local PSF width of its core tile (per tile and per frame,
     #: from the frame's PSFEx model: relphot.variables.tile_seeing; the per-frame PSF FWHM of
     #: psf_faint_zp.csv where a model is missing) at |Pearson r| >= ``seeing_corr_threshold`` is
-    #: refit with its best-fit linear seeing term removed, and dropped when the residual no
-    #: longer passes the candidate gates. On forced PSF photometry a point-PSF fit to a blended or
+    #: fitted as constant + linear time + seeing; when the seeing coefficient is below
+    #: ``seeing_min_sigma`` standard errors (scaled by the reduced chi-squared of the fit) the
+    #: star is released and keeps its verdict -- a seeing that drifts monotonically makes every
+    #: ramp-like variable correlate with it (T80S 20250527) -- otherwise it is refit with that
+    #: seeing term removed, and dropped when the residual no longer passes the candidate gates.
+    #: On forced PSF photometry a point-PSF fit to a blended or
     #: extended source recovers more flux when the PSF is broader (T80S 20251220: 844 candidates
     #: against 23-318 on normal nights, median profile vs PSF FWHM r = +0.85); the PSF width
     #: differs across the detector (up to ~1 px between corner and centre), hence per tile.
     #: ``False`` turns the guard off; it is also off for a night with no usable seeing.
     seeing_guard: bool = True
     seeing_corr_threshold: float = 0.5
+    #: Standard errors the seeing coefficient must reach for the seeing guard to retest a
+    #: correlated candidate (see above); below it the candidate is released.
+    seeing_min_sigma: float = 2.0
 
     # --- catalogue cross-match (relphot.catalogs) ---
     catalogs_enabled: bool = True
