@@ -242,12 +242,12 @@ def _drift_seeing(bjd: np.ndarray, rng: np.random.Generator, jitter: float = 0.1
     return 3.6 - 0.8 * x + jitter * rng.standard_normal(bjd.size)
 
 
-def _drift_scenario(target_extra, seed: int):
+def _drift_scenario(target_extra, seed: int, jitter: float = 0.15):
     n_stars, n_comp, target = 100, 80, 99
     night, tilemap, lc, lc_err, epoch_ok, frame_kept, star_best_aper, bjd, mag = _scenario(
         n_stars=n_stars, seed=seed
     )
-    seeing = _drift_seeing(bjd, np.random.default_rng(seed + 100))
+    seeing = _drift_seeing(bjd, np.random.default_rng(seed + 100), jitter)
     x = (bjd - bjd[0]) / (bjd[-1] - bjd[0])
     lc[target, :, 0] += target_extra(x, seeing)
     mask = np.zeros((n_stars, 1), dtype=bool)
@@ -284,13 +284,43 @@ def test_linear_in_seeing_star_excluded_with_drifting_seeing() -> None:
     assert guarded.variable_class[target] == "none"
 
 
-def test_seeing_min_sigma_zero_retests_every_correlated_star() -> None:
-    """With ``seeing_min_sigma = 0`` nothing is released: the seeing term is always removed."""
-    args, seeing, target = _drift_scenario(lambda x, _s: 0.1 * (x - 0.5), seed=31)
+def test_seeing_min_sigma_zero_restores_seeing_only_veto() -> None:
+    """``seeing_min_sigma = 0`` releases nothing: the seeing-only retest absorbs a ramp."""
+    args, seeing, target = _drift_scenario(lambda x, _s: 0.1 * (x - 0.5), seed=31, jitter=0.05)
     result = _run(*args, seeing=seeing, settings=_settings_with(seeing_min_sigma=0.0))
     assert abs(result.seeing_corr[target]) >= Settings().search.seeing_corr_threshold
-    # the retest still removes only the seeing term, so the ramp itself keeps it a candidate
-    assert result.variable_candidate[target]
+    assert result.seeing_excluded[target]
+    assert not result.variable_candidate[target]
+
+
+def test_significant_seeing_term_retested_with_seeing_only_fit(monkeypatch) -> None:
+    """A significant seeing term is removed with the constant + seeing fit's coefficient."""
+    import relphot.variables as variables
+
+    args, seeing, target = _drift_scenario(
+        lambda x, s: 0.1 * (s - s.mean()) + 0.05 * (x - 0.5), seed=32
+    )
+    calls = []
+    original = variables.fit_star_variability_metrics
+
+    def recording(t, y, err, cbv_rows, settings):
+        calls.append((np.array(t), np.array(y), np.array(err)))
+        return original(t, y, err, cbv_rows, settings)
+
+    monkeypatch.setattr(variables, "fit_star_variability_metrics", recording)
+    result = _run(*args, seeing=seeing)
+    assert abs(result.seeing_corr[target]) >= Settings().search.seeing_corr_threshold
+    # the target is the last star: its candidate fit, then its seeing retest
+    t, y, err = calls[-2]
+    y_retest = calls[-1][1]
+    s_c = seeing - seeing.mean()
+    sw = 1.0 / err
+    design = np.column_stack([np.ones_like(s_c), s_c])
+    beta = np.linalg.lstsq(design * sw[:, None], y * sw, rcond=None)[0]
+    np.testing.assert_allclose(y_retest, y - beta[1] * s_c, rtol=0, atol=1e-12)
+    # not the coefficient of the constant + time + seeing fit
+    c_joint, _sigma, _s_c = variables._seeing_coefficient(t, seeing, y, err)
+    assert abs(c_joint - beta[1]) > 1e-3
 
 
 def test_seeing_with_too_few_finite_frames_skips_guard() -> None:

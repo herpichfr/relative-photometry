@@ -934,8 +934,9 @@ class SearchSettings:
     #: fitted as constant + linear time + seeing; when the seeing coefficient is below
     #: ``seeing_min_sigma`` standard errors (scaled by the reduced chi-squared of the fit) the
     #: star is released and keeps its verdict -- a seeing that drifts monotonically makes every
-    #: ramp-like variable correlate with it (T80S 20250527) -- otherwise it is refit with that
-    #: seeing term removed, and dropped when the residual no longer passes the candidate gates.
+    #: ramp-like variable correlate with it (T80S 20250527) -- otherwise it is refit with the
+    #: best-fit seeing term of a constant + seeing fit (no time term) removed, and dropped when
+    #: the residual no longer passes the candidate gates.
     #: On forced PSF photometry a point-PSF fit to a blended or
     #: extended source recovers more flux when the PSF is broader (T80S 20251220: 844 candidates
     #: against 23-318 on normal nights, median profile vs PSF FWHM r = +0.85); the PSF width
