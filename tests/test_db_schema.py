@@ -56,6 +56,10 @@ def test_init_schema_creates_tables(test_conn) -> None:
         "night", "frame", "object", "star_night", "lightcurve", "detection",
         "catalog_match", "mn_run", "tie", "periodogram", "schema_version",
         "transit_shape", "transit_match", "period_estimate",
+        "night_tile", "tile_lc", "reference_member", "comparison_member",
+        "repeat_link", "repeat_family", "repeat_family_member", "repeat_ephemeris",
+        "repeat_decision", "raw_frame", "raw_header", "raw_rule", "raw_scan_dir",
+        "raw_night_summary",
     }
     with test_conn.cursor() as cur:
         cur.execute(
@@ -147,8 +151,8 @@ def test_migration_004_from_v3_maps_class_to_flags(test_conn) -> None:
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [4, 5, 6, 7, 8, 9, 10]
-    assert current_version(test_conn) == 10
+    assert init_schema(test_conn) == [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    assert current_version(test_conn) == 17
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -282,7 +286,7 @@ def test_migration_005_verify_status_backfill_and_check(test_conn) -> None:
             )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [5, 6, 7, 8, 9, 10]
+    assert init_schema(test_conn) == [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -305,7 +309,7 @@ def test_migration_007_night_zero_point_defaults_existing_nights_to_assumed(test
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [7, 8, 9, 10]
+    assert init_schema(test_conn) == [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 
     with test_conn.cursor() as cur:
         cur.execute("SELECT zp, zp_source FROM relphot.night")
@@ -332,7 +336,7 @@ def test_migration_008_night_zero_point_source_accepts_measured(test_conn) -> No
         cur.execute("UPDATE relphot.night SET zp_source = 'measured'")
     test_conn.rollback()
 
-    assert init_schema(test_conn) == [8, 9, 10]
+    assert init_schema(test_conn) == [8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -373,7 +377,7 @@ def test_migration_009_coincidence_columns_and_table_from_v8(test_conn) -> None:
         (det_id,) = cur.fetchone()
     test_conn.commit()
 
-    assert init_schema(test_conn) == [9, 10]
+    assert init_schema(test_conn) == [9, 10, 11, 12, 13, 14, 15, 16, 17]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -472,8 +476,8 @@ def test_migration_006_guided_reprocessing_schema_from_v5(test_conn) -> None:
         )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [6, 7, 8, 9, 10]
-    assert current_version(test_conn) == 10
+    assert init_schema(test_conn) == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    assert current_version(test_conn) == 17
 
     with test_conn.cursor() as cur:
         # existing rows: searches' detections, no inflation information, no new estimate info
@@ -567,7 +571,7 @@ def test_migration_006_user_night_review_from_v5_backfills_object_level_flags(te
                 )
     test_conn.commit()
 
-    assert init_schema(test_conn) == [6, 7, 8, 9, 10]
+    assert init_schema(test_conn) == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 
     with test_conn.cursor() as cur:
         cur.execute(
@@ -796,7 +800,7 @@ def test_migration_010_loose_night_ids_from_v9(test_conn) -> None:
             (["a", "b"],),
         )
     test_conn.commit()
-    assert init_schema(test_conn) == [10]
+    assert init_schema(test_conn) == [10, 11, 12, 13, 14, 15, 16, 17]
     assert init_schema(test_conn) == []
 
     with test_conn.cursor() as cur:
@@ -819,3 +823,546 @@ def test_migration_010_loose_night_ids_from_v9(test_conn) -> None:
     with pytest.raises(psycopg.errors.NotNullViolation), test_conn.cursor() as cur:
         cur.execute("INSERT INTO relphot.mn_run (stem, loose_night_ids) VALUES ('bad', NULL)")
     test_conn.rollback()
+
+
+def test_migration_011_members_from_v10(test_conn) -> None:
+    _apply_up_to(test_conn, 10)
+    with test_conn.cursor() as cur:
+        # Insert a night
+        cur.execute(
+            "INSERT INTO relphot.night (telescope, night_date, label, source_dir) "
+            "VALUES ('T80S', '2025-01-01', 'test', '/tmp/test') RETURNING night_id"
+        )
+        (night_id,) = cur.fetchone()
+        # Insert an object
+        cur.execute(
+            "INSERT INTO relphot.object (name, ra, dec) VALUES ('obj1', 1.0, 1.0) "
+            "RETURNING obj_id"
+        )
+        (obj_id,) = cur.fetchone()
+    test_conn.commit()
+
+    assert init_schema(test_conn) == [11, 12, 13, 14, 15, 16, 17]
+    assert init_schema(test_conn) == []
+
+    with test_conn.cursor() as cur:
+        # Test night_tile creation and PK uniqueness
+        cur.execute(
+            "INSERT INTO relphot.night_tile (night_id, tile) VALUES (%s, 0)",
+            (night_id,),
+        )
+        cur.execute(
+            "INSERT INTO relphot.tile_lc (night_id, tile, aperture, ref_flux, ref_flux_err) "
+            "VALUES (%s, 0, 0, %s, %s)",
+            (night_id, [1.0, 2.0, float('nan')], [0.1, 0.2, float('nan')]),
+        )
+        cur.execute(
+            "INSERT INTO relphot.reference_member"
+            " (night_id, tile, star_id, obj_id, ra, dec, mag, weight, in_core) "
+            "VALUES (%s, 0, 100, %s, 1.0, 1.0, 10.0, 0.5, true)",
+            (night_id, obj_id),
+        )
+        cur.execute(
+            "INSERT INTO relphot.comparison_member"
+            " (night_id, tile, aperture, star_id, obj_id, ra, dec, mag, weight, norm_flux) "
+            "VALUES (%s, 0, 0, 101, NULL, 2.0, 2.0, 11.0, 0.3, %s)",
+            (night_id, [1.0, 1.1, float('nan')]),
+        )
+    test_conn.commit()
+
+    # Test PK duplicate rejection
+    with pytest.raises(psycopg.errors.IntegrityError), test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.night_tile (night_id, tile) VALUES (%s, 0)",
+            (night_id,),
+        )
+    test_conn.rollback()
+
+    # Test cascade delete from night
+    with test_conn.cursor() as cur:
+        cur.execute("DELETE FROM relphot.night WHERE night_id = %s", (night_id,))
+    test_conn.commit()
+
+    with test_conn.cursor() as cur:
+        # All related rows should be deleted
+        cur.execute("SELECT COUNT(*) FROM relphot.night_tile WHERE night_id = %s", (night_id,))
+        assert cur.fetchone() == (0,)
+        cur.execute(
+            "SELECT COUNT(*) FROM relphot.reference_member WHERE night_id = %s",
+            (night_id,),
+        )
+        assert cur.fetchone() == (0,)
+        cur.execute(
+            "SELECT COUNT(*) FROM relphot.comparison_member WHERE night_id = %s",
+            (night_id,),
+        )
+        assert cur.fetchone() == (0,)
+
+    # Insert again to test cascade from night_tile
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.night (telescope, night_date, label, source_dir) "
+            "VALUES ('T80S', '2025-01-02', 'test2', '/tmp/test2') RETURNING night_id"
+        )
+        (night_id2,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.night_tile (night_id, tile) VALUES (%s, 1)",
+            (night_id2,),
+        )
+        cur.execute(
+            "INSERT INTO relphot.tile_lc (night_id, tile, aperture, ref_flux, ref_flux_err) "
+            "VALUES (%s, 1, 1, %s, %s)",
+            (night_id2, [1.0], [0.1]),
+        )
+        cur.execute(
+            "INSERT INTO relphot.reference_member (night_id, tile, star_id, ra, dec) "
+            "VALUES (%s, 1, 200, 3.0, 3.0)",
+            (night_id2,),
+        )
+        cur.execute(
+            "INSERT INTO relphot.comparison_member"
+            " (night_id, tile, aperture, star_id, ra, dec, norm_flux) "
+            "VALUES (%s, 1, 1, 201, 4.0, 4.0, %s)",
+            (night_id2, [1.0]),
+        )
+    test_conn.commit()
+
+    # Test cascade delete from night_tile
+    with test_conn.cursor() as cur:
+        cur.execute("DELETE FROM relphot.night_tile WHERE night_id = %s AND tile = 1", (night_id2,))
+    test_conn.commit()
+
+    with test_conn.cursor() as cur:
+        # tile_lc, reference_member, comparison_member should be deleted
+        cur.execute(
+            "SELECT COUNT(*) FROM relphot.tile_lc WHERE night_id = %s AND tile = 1",
+            (night_id2,),
+        )
+        assert cur.fetchone() == (0,)
+        cur.execute(
+            "SELECT COUNT(*) FROM relphot.reference_member WHERE night_id = %s AND tile = 1",
+            (night_id2,),
+        )
+        assert cur.fetchone() == (0,)
+        cur.execute(
+            "SELECT COUNT(*) FROM relphot.comparison_member WHERE night_id = %s AND tile = 1",
+            (night_id2,),
+        )
+        assert cur.fetchone() == (0,)
+
+    # Test obj_id SET NULL on object delete
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.night_tile (night_id, tile) VALUES (%s, 2)",
+            (night_id2,),
+        )
+        cur.execute(
+            "INSERT INTO relphot.reference_member (night_id, tile, star_id, obj_id, ra, dec) "
+            "VALUES (%s, 2, 300, %s, 5.0, 5.0)",
+            (night_id2, obj_id),
+        )
+    test_conn.commit()
+
+    with test_conn.cursor() as cur:
+        cur.execute("DELETE FROM relphot.object WHERE obj_id = %s", (obj_id,))
+    test_conn.commit()
+
+    with test_conn.cursor() as cur:
+        # obj_id should be NULL but row still exists
+        cur.execute(
+            "SELECT obj_id FROM relphot.reference_member WHERE night_id = %s AND star_id = 300",
+            (night_id2,),
+        )
+        assert cur.fetchone() == (None,)
+
+    # Test role permissions
+    with test_conn.cursor() as cur:
+        for table in ("night_tile", "tile_lc", "reference_member", "comparison_member"):
+            for role in ("relphot_ro", "relphot_web"):
+                cur.execute(
+                    "SELECT has_table_privilege(%s, 'relphot.' || %s, 'SELECT')",
+                    (role, table),
+                )
+                assert cur.fetchone() == (True,), f"{role} should have SELECT on {table}"
+            cur.execute(
+                "SELECT has_table_privilege('relphot_ro', 'relphot.' || %s, 'INSERT')",
+                (table,),
+            )
+            assert cur.fetchone() == (False,), f"relphot_ro should not have INSERT on {table}"
+    test_conn.commit()
+
+
+def test_migration_012_repeat_events_from_v11(test_conn) -> None:
+    _apply_up_to(test_conn, 11)
+    test_conn.commit()
+    assert init_schema(test_conn) == [12, 13, 14, 15, 16, 17]
+    assert current_version(test_conn) == 17
+
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.object (name, ra, dec) VALUES ('o', 0, 0) RETURNING obj_id"
+        )
+        (obj_id,) = cur.fetchone()
+        night_ids = []
+        for label in ("a", "b"):
+            cur.execute(
+                "INSERT INTO relphot.night (telescope, night_date, label, source_dir) "
+                "VALUES ('T80S', '2025-01-01', %s, %s) RETURNING night_id",
+                (label, f"/tmp/{label}"),
+            )
+            night_ids.append(cur.fetchone()[0])
+        det_ids = []
+        for night_id in night_ids:
+            cur.execute(
+                "INSERT INTO relphot.detection (obj_id, night_id, kind) "
+                "VALUES (%s, %s, 'transit') RETURNING det_id",
+                (obj_id, night_id),
+            )
+            det_ids.append(cur.fetchone()[0])
+        det_a, det_b = det_ids
+        cur.execute(
+            "INSERT INTO relphot.repeat_link (det_a, det_b, obj_id, night_a, night_b, phys_ok, "
+            "linked, decision) VALUES (%s, %s, %s, %s, %s, true, true, 'SAME')",
+            (det_a, det_b, obj_id, *night_ids),
+        )
+        cur.execute(
+            "INSERT INTO relphot.repeat_family (obj_id, family_key, n_members, member_night_ids) "
+            "VALUES (%s, 'k', 2, %s) RETURNING fam_id",
+            (obj_id, night_ids),
+        )
+        (fam_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.repeat_family_member (fam_id, det_id) VALUES (%s, %s), (%s, %s)",
+            (fam_id, det_a, fam_id, det_b),
+        )
+        cur.execute(
+            "INSERT INTO relphot.repeat_ephemeris (fam_id, obj_id, family_key, alias_k, period, "
+            "tc0, status) VALUES (%s, %s, 'k', 1, 2.0, 2460000.0, 'allowed')",
+            (fam_id, obj_id),
+        )
+        cur.execute(
+            "INSERT INTO relphot.repeat_decision (obj_id, night_a, night_b, tc_a, tc_b, decision) "
+            "VALUES (%s, %s, %s, 1.0, 2.0, 'SAME')",
+            (obj_id, *night_ids),
+        )
+        cur.execute("SELECT decision, updated_at IS NOT NULL FROM relphot.repeat_decision")
+        assert cur.fetchone() == ("SAME", True)
+        for role in ("relphot_ro", "relphot_web"):
+            for table in ("repeat_link", "repeat_family", "repeat_family_member",
+                          "repeat_ephemeris", "repeat_decision"):
+                cur.execute(
+                    "SELECT has_table_privilege(%s, 'relphot.' || %s, 'SELECT'), "
+                    "has_table_privilege(%s, 'relphot.' || %s, 'INSERT')",
+                    (role, table, role, table),
+                )
+                assert cur.fetchone() == (True, False)  # no role has a table-wide INSERT
+        cur.execute(
+            "SELECT has_table_privilege('relphot_web', 'relphot.repeat_decision', 'DELETE'), "
+            "has_column_privilege('relphot_web', 'relphot.repeat_decision', 'decision', 'UPDATE'), "
+            "has_column_privilege('relphot_web', 'relphot.repeat_decision', 'tc_a', 'UPDATE'), "
+            "has_column_privilege('relphot_web', 'relphot.repeat_decision', 'decision', 'INSERT'), "
+            "has_column_privilege('relphot_ro', 'relphot.repeat_decision', 'decision', 'INSERT'), "
+            "has_column_privilege('relphot_web', 'relphot.repeat_link', 'linked', 'INSERT')"
+        )
+        # the web may only write the person's decisions
+        assert cur.fetchone() == (True, True, False, True, False, False)
+    test_conn.commit()
+
+    bad = (
+        (
+            "INSERT INTO relphot.repeat_decision (obj_id, night_a, night_b, tc_a, tc_b, decision) "
+            "VALUES (%s, %s, %s, 1.0, 3.0, 'MAYBE')", (obj_id, *night_ids),
+            psycopg.errors.CheckViolation,
+        ),
+        (
+            "INSERT INTO relphot.repeat_decision (obj_id, night_a, night_b, tc_a, tc_b, decision) "
+            "VALUES (%s, %s, %s, 1.0, 3.0, 'SAME')", (obj_id, night_ids[1], night_ids[0]),
+            psycopg.errors.CheckViolation,
+        ),
+        (
+            "INSERT INTO relphot.repeat_ephemeris (obj_id, family_key, alias_k, period, tc0, "
+            "status) VALUES (%s, 'x', 1, 1.0, 1.0, 'maybe')", (obj_id,),
+            psycopg.errors.CheckViolation,
+        ),
+        (
+            "INSERT INTO relphot.repeat_link (det_a, det_b, obj_id, night_a, night_b, phys_ok, "
+            "linked) VALUES (%s, %s, %s, 1, 2, true, true)", (det_b, det_a, obj_id),
+            psycopg.errors.CheckViolation,
+        ),
+        (
+            "INSERT INTO relphot.repeat_ephemeris (obj_id, family_key, alias_k, period, tc0, "
+            "status) VALUES (%s, 'k', 1, 1.0, 1.0, 'allowed')", (obj_id,),
+            psycopg.errors.UniqueViolation,
+        ),
+    )
+    for sql, params, error in bad:
+        with pytest.raises(error), test_conn.cursor() as cur:
+            cur.execute(sql, params)
+        test_conn.rollback()
+
+    with test_conn.cursor() as cur:
+        # the rows of a reloaded detection go with it; the ephemeris is kept as history
+        cur.execute("DELETE FROM relphot.detection WHERE det_id = %s", (det_a,))
+        cur.execute("SELECT count(*) FROM relphot.repeat_link")
+        assert cur.fetchone() == (0,)
+        cur.execute("SELECT count(*) FROM relphot.repeat_family_member")
+        assert cur.fetchone() == (1,)
+        cur.execute("DELETE FROM relphot.repeat_family WHERE fam_id = %s", (fam_id,))
+        cur.execute("SELECT count(*), count(fam_id) FROM relphot.repeat_ephemeris")
+        assert cur.fetchone() == (1, 0)
+        cur.execute("SELECT count(*) FROM relphot.repeat_decision")
+        assert cur.fetchone() == (1,)
+    test_conn.commit()
+
+
+def test_migration_013_supersede_from_v12(test_conn) -> None:
+    _apply_up_to(test_conn, 12)
+    test_conn.commit()
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.object (name, ra, dec) VALUES ('o', 0, 0) RETURNING obj_id"
+        )
+        (obj_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.night (telescope, night_date, label, source_dir) "
+            "VALUES ('T80S', '2025-01-01', 'a', '/tmp/a') RETURNING night_id"
+        )
+        (night_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.detection (obj_id, night_id, kind, origin) "
+            "VALUES (%s, %s, 'transit', 'search'), (%s, %s, 'transit', 'user') RETURNING det_id",
+            (obj_id, night_id, obj_id, night_id),
+        )
+        det_ids = [row[0] for row in cur.fetchall()]
+    test_conn.commit()
+
+    assert init_schema(test_conn) == [13, 14, 15, 16, 17]
+    assert current_version(test_conn) == 17
+
+    with test_conn.cursor() as cur:
+        # no row is linked by the migration
+        cur.execute("SELECT count(*) FROM relphot.detection WHERE superseded_by IS NOT NULL")
+        assert cur.fetchone() == (0,)
+        # the web role may set the link and nothing else new
+        cur.execute(
+            "SELECT has_column_privilege('relphot_web', 'relphot.detection', 'superseded_by', "
+            "'UPDATE'), has_column_privilege('relphot_web', 'relphot.detection', 'obj_id', "
+            "'UPDATE'), has_column_privilege('relphot_ro', 'relphot.detection', 'superseded_by', "
+            "'UPDATE'), has_column_privilege('relphot_ro', 'relphot.detection', 'superseded_by', "
+            "'SELECT')"
+        )
+        assert cur.fetchone() == (True, False, False, True)
+        cur.execute(
+            "UPDATE relphot.detection SET superseded_by = %s WHERE det_id = %s",
+            (det_ids[1], det_ids[0]),
+        )
+        cur.execute(
+            "SELECT count(*) FROM relphot.detection WHERE superseded_by = %s", (det_ids[1],)
+        )
+        assert cur.fetchone() == (1,)
+    test_conn.commit()
+
+
+def test_migration_014_edge_clip_columns_from_v13(test_conn) -> None:
+    _apply_up_to(test_conn, 13)
+    test_conn.commit()
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.object (name, ra, dec) VALUES ('o', 0, 0) RETURNING obj_id"
+        )
+        (obj_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.night (telescope, night_date, label, source_dir) "
+            "VALUES ('T80S', '2025-01-01', 'a', '/tmp/a') RETURNING night_id"
+        )
+        (night_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.detection (obj_id, night_id, kind) "
+            "VALUES (%s, %s, 'transit') RETURNING det_id",
+            (obj_id, night_id),
+        )
+        (det_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.transit_shape (det_id, obj_id, tc, input, converged) "
+            "VALUES (%s, %s, 2460000.5, 'night', true)",
+            (det_id, obj_id),
+        )
+    test_conn.commit()
+
+    assert init_schema(test_conn) == [14, 15, 16, 17]
+    assert current_version(test_conn) == 17
+
+    with test_conn.cursor() as cur:
+        # an existing shape row keeps its values; the new columns are NULL until re-analysed
+        cur.execute(
+            "SELECT tc, edge_clip_bjd, edge_adjacent, n_outside FROM relphot.transit_shape"
+        )
+        assert cur.fetchone() == (2460000.5, None, None, None)
+        cur.execute(
+            "UPDATE relphot.transit_shape SET edge_clip_bjd = %s, edge_adjacent = true, "
+            "n_outside = 3",
+            ([2460000.25, 2460000.75],),
+        )
+        cur.execute("SELECT edge_clip_bjd, edge_adjacent, n_outside FROM relphot.transit_shape")
+        assert cur.fetchone() == ([2460000.25, 2460000.75], True, 3)
+    test_conn.commit()
+
+
+def test_migration_015_var_verdict_and_events_agree_and_var_reviewed_at_from_v14(test_conn) -> None:
+    _apply_up_to(test_conn, 14)
+    test_conn.commit()
+    with test_conn.cursor() as cur:
+        nights = []
+        for k in range(3):
+            cur.execute(
+                "INSERT INTO relphot.night (telescope, night_date, label, source_dir) "
+                "VALUES ('T80S', %s, %s, %s) RETURNING night_id",
+                (f"2025-01-0{k + 1}", f"n{k}", f"/tmp/n{k}"),
+            )
+            nights.append(cur.fetchone()[0])
+        n1, n2, n3 = nights
+
+        def obj(name: str) -> int:
+            cur.execute(
+                "INSERT INTO relphot.object (name, ra, dec) VALUES (%s, 0, 0) RETURNING obj_id",
+                (name,),
+            )
+            return cur.fetchone()[0]
+
+        def event(obj_id: int, night_id: int, status: str, kind: str = "variable") -> int:
+            cur.execute(
+                "INSERT INTO relphot.detection (obj_id, night_id, kind, status) "
+                "VALUES (%s, %s, %s, %s) RETURNING det_id",
+                (obj_id, night_id, kind, status),
+            )
+            return cur.fetchone()[0]
+
+        def review(obj_id: int, night_id: int, exop, var, at: str) -> None:
+            cur.execute(
+                "INSERT INTO relphot.user_night_review "
+                "(obj_id, night_id, exop_verdict, var_verdict, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (obj_id, night_id, exop, var, at),
+            )
+
+        # A: a CONFIRMED night: the open event is confirmed, a person's rejection stands
+        a = obj("A")
+        a_open, a_rej = event(a, n1, "UNCONFIRMED"), event(a, n1, "REJECTED")
+        review(a, n1, None, "CONFIRMED", "2025-03-01 10:00+00")
+        review(a, n2, None, "CONFIRMED", "2025-03-02 10:00+00")  # no event on that night
+        # B: a REJECTED night rejects every event, even a CONFIRMED one
+        b = obj("B")
+        b_open, b_conf = event(b, n1, "UNCONFIRMED"), event(b, n1, "CONFIRMED")
+        review(b, n1, None, "REJECTED", "2025-03-03 10:00+00")
+        # C: every event was rejected: CONFIRMED confirms them all
+        c = obj("C")
+        c_rej = event(c, n1, "REJECTED")
+        review(c, n1, "REJECTED", "CONFIRMED", "2025-03-04 10:00+00")
+        # D: no verdict on the night, the events carry one
+        d = obj("D")
+        d_conf, d_open = event(d, n1, "CONFIRMED"), event(d, n1, "UNCONFIRMED")
+        d_rej = event(d, n2, "REJECTED")
+        d_mixed = [event(d, n3, "REJECTED"), event(d, n3, "UNCONFIRMED")]
+        # F: only an EXOP verdict, and an open variability event: nothing to do
+        f = obj("F")
+        f_open = event(f, n1, "UNCONFIRMED")
+        review(f, n1, "CONFIRMED", None, "2025-03-05 10:00+00")
+        # G: a multi-night event (no night) and a variability event of an object with a review
+        # row on another night
+        g = obj("G")
+        cur.execute(
+            "INSERT INTO relphot.mn_run (stem, loaded_at) VALUES ('mn', now()) RETURNING mn_run_id"
+        )
+        (mn_run_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.detection (obj_id, mn_run_id, kind, status) "
+            "VALUES (%s, %s, 'internight', 'REJECTED') RETURNING det_id",
+            (g, mn_run_id),
+        )
+        (g_mn,) = cur.fetchone()
+    test_conn.commit()
+
+    assert init_schema(test_conn) == [15, 16, 17]
+
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT det_id, status FROM relphot.detection")
+        status = dict(cur.fetchall())
+        cur.execute(
+            "SELECT obj_id, night_id, exop_verdict, var_verdict FROM relphot.user_night_review "
+            "ORDER BY obj_id, night_id"
+        )
+        reviews = cur.fetchall()
+        cur.execute(
+            "SELECT name, var_reviewed_at FROM relphot.object ORDER BY name",
+        )
+        stamps = dict(cur.fetchall())
+    # night -> events
+    assert (status[a_open], status[a_rej]) == ("CONFIRMED", "REJECTED")
+    assert (status[b_open], status[b_conf]) == ("REJECTED", "REJECTED")
+    assert status[c_rej] == "CONFIRMED"
+    assert status[f_open] == "UNCONFIRMED"
+    assert status[g_mn] == "REJECTED"  # a multi-night event is not a night's
+    # events -> night, only where the night had no VAR verdict
+    assert reviews == [
+        (a, n1, None, "CONFIRMED"), (a, n2, None, "CONFIRMED"),
+        (b, n1, None, "REJECTED"),
+        (c, n1, "REJECTED", "CONFIRMED"),
+        (d, n1, None, "CONFIRMED"), (d, n2, None, "REJECTED"),
+        (f, n1, "CONFIRMED", None),
+    ]
+    assert [status[i] for i in (d_conf, d_open, d_rej)] == ["CONFIRMED", "UNCONFIRMED", "REJECTED"]
+    assert [status[i] for i in d_mixed] == ["REJECTED", "UNCONFIRMED"]
+    # var_reviewed_at: when the person last set a VAR verdict of the object (D's are the
+    # migration's own: now)
+    assert stamps["A"].isoformat().startswith("2025-03-02T10:00")
+    assert stamps["B"].isoformat().startswith("2025-03-03T10:00")
+    assert stamps["C"].isoformat().startswith("2025-03-04T10:00")
+    assert stamps["D"] is not None and stamps["D"].year >= 2026
+    assert stamps["F"] is None and stamps["G"] is None
+
+    # the web role may stamp it and nothing else of the kind
+    owner_dsn = _test_dsn()
+    web_password = os.environ.get("RELPHOT_WEB_PASSWORD") or read_env_value(
+        default_env_path(), "RELPHOT_WEB_PASSWORD"
+    )
+    if web_password:
+        web_dsn = re.sub(r"//[^:]+:[^@]+@", f"//relphot_web:{web_password}@", owner_dsn)
+        with psycopg.connect(web_dsn, autocommit=True) as web, web.cursor() as cur:
+            cur.execute("UPDATE relphot.object SET var_reviewed_at = now() WHERE obj_id = %s", (a,))
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                cur.execute("UPDATE relphot.object SET n_nights = 1 WHERE obj_id = %s", (a,))
+
+
+def test_migration_017_raw_inventory_from_v16(test_conn) -> None:
+    _apply_up_to(test_conn, 16)
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO relphot.night (telescope, night_date, label) "
+            "VALUES ('T80S', '2025-12-04', '20251204') RETURNING night_id"
+        )
+        (night_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.frame (night_id, frame_index, file_name) VALUES (%s, 0, 'a.fits')",
+            (night_id,),
+        )
+    test_conn.commit()
+
+    assert init_schema(test_conn) == [17]
+    assert current_version(test_conn) == 17
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT file_name, raw_id FROM relphot.frame")
+        assert cur.fetchall() == [("a.fits", None)]  # the new link column starts empty
+        cur.execute("SELECT count(*) FROM relphot.raw_night_summary")
+        assert cur.fetchone() == (0,)
+        # the web roles read the inventory and write nothing of it
+        for role in ("relphot_ro", "relphot_web"):
+            for table in ("raw_frame", "raw_header", "raw_rule", "raw_scan_dir",
+                          "raw_night_summary"):
+                cur.execute(
+                    "SELECT has_table_privilege(%s, %s, 'SELECT'), "
+                    "has_table_privilege(%s, %s, 'INSERT'), "
+                    "has_table_privilege(%s, %s, 'UPDATE'), "
+                    "has_table_privilege(%s, %s, 'DELETE')",
+                    (role, f"relphot.{table}") * 4,
+                )
+                assert cur.fetchone() == (True, False, False, False), (role, table)

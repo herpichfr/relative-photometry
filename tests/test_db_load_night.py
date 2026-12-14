@@ -397,6 +397,70 @@ def test_load_night_lightcurve_matches_input(test_conn, tmp_path) -> None:
         assert flux == pytest.approx(expected_flux, abs=1e-2)
 
 
+def test_load_night_keeps_r90_flags_and_raw_features(test_conn, tmp_path) -> None:
+    """R90 flag names land in ``detection.flags`` (text, no migration) and the raw
+    features in ``extra``; a search-metrics file written before R90 still loads (above)."""
+    root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
+    _write_night1(root)
+    path = root / "lc" / "night_lc_search_metrics.parquet"
+    sm = pd.read_parquet(path)
+    n = len(sm)
+    sm["transit_r90_evaluated"] = np.array([False] * 4 + [True] + [False])
+    sm["transit_r90_pass"] = np.zeros(n, dtype=bool)
+    for name, value in (
+        ("top1_share", 0.55), ("top3_share", 0.7), ("reg_dchi2_ratio", 0.1),
+        ("reg_depth_ratio", 0.9), ("clip3_dchi2", 4.0), ("dbic_flat", np.nan),
+    ):
+        sm[f"transit_{name}"] = np.nan
+        sm.loc[4, f"transit_{name}"] = value
+    sm.loc[4, "transit_flags_str"] = "R90_SINGLE_POINT|R90_SYSTEMATICS|R90_CLIP|R90_FLAT"
+    sm.to_parquet(path)
+    load_night(test_conn, root, settings=_SETTINGS)
+
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT tier, flags, extra->>'transit_r90_pass', extra->>'transit_top1_share', "
+            "extra->>'transit_dbic_flat' FROM relphot.detection"
+        )
+        rows = cur.fetchall()
+    flags = "R90_SINGLE_POINT|R90_SYSTEMATICS|R90_CLIP|R90_FLAT"
+    assert rows == [(1, flags, "false", "0.55", None)]
+
+
+def test_load_night_keeps_neighbour_shared_event_flag_and_partner(test_conn, tmp_path) -> None:
+    """``NEIGHBOUR_SHARED_EVENT`` lands in ``detection.flags`` (text, no migration) and the
+    partner's numbers in ``extra``; a file written before the flag still loads (above)."""
+    root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
+    _write_night1(root)
+    path = root / "lc" / "night_lc_search_metrics.parquet"
+    sm = pd.read_parquet(path)
+    n = len(sm)
+    sm["transit_shared_partner"] = np.full(n, -1, dtype=np.int64)
+    sm["transit_shared_is_source"] = np.zeros(n, dtype=bool)
+    sm["transit_shared_gaia_id"] = np.full(n, "", dtype=object)
+    for name in ("sep_arcsec", "depth", "dip_sigma", "dtc_hours", "deficit_ratio"):
+        sm[f"transit_shared_{name}"] = np.nan
+    sm.loc[4, "transit_shared_partner"] = 5
+    sm.loc[4, "transit_shared_is_source"] = True
+    sm.loc[4, "transit_shared_gaia_id"] = "6458529931463278976"
+    for name, value in (("sep_arcsec", 5.2), ("depth", 0.052), ("dip_sigma", 6.7),
+                        ("dtc_hours", np.nan), ("deficit_ratio", 0.78)):
+        sm.loc[4, f"transit_shared_{name}"] = value
+    sm.loc[4, "transit_flags_str"] = "NEIGHBOUR_SHARED_EVENT"
+    sm.to_parquet(path)
+    load_night(test_conn, root, settings=_SETTINGS)
+
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT tier, flags, extra->>'transit_shared_partner', "
+            "extra->>'transit_shared_is_source', extra->>'transit_shared_gaia_id', "
+            "extra->>'transit_shared_sep_arcsec', extra->>'transit_shared_dtc_hours' "
+            "FROM relphot.detection"
+        )
+        rows = cur.fetchall()
+    assert rows == [(1, "NEIGHBOUR_SHARED_EVENT", "5", "true", "6458529931463278976", "5.2", None)]
+
+
 def test_load_night_classes_and_detections(test_conn, tmp_path) -> None:
     root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
     _write_night1(root)
@@ -742,6 +806,69 @@ def test_reload_spares_an_orphan_object_that_only_has_a_review_row(test_conn, tm
         assert [r[0] for r in cur.fetchall()] == ["reviewed_only"]
 
 
+def test_reload_reattaches_supersede_links_in_both_directions(
+    test_conn, tmp_path, caplog
+) -> None:
+    root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
+    _write_night1(root)
+    report = load_night(test_conn, root, settings=_SETTINGS)
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT obj_id, det_id FROM relphot.detection WHERE kind = 'transit'")
+        obj_id, search_det = cur.fetchone()
+        # a RERUN of the same transit (the search event is at tc 2460000.55, 1.5 h long)
+        cur.execute(
+            "INSERT INTO relphot.detection (obj_id, night_id, kind, depth, tc_bjd_tdb, "
+            "duration_h, flags, origin) VALUES (%s, %s, 'transit', 0.02, 2460000.555, 1.0, "
+            "'USER', 'user') RETURNING det_id",
+            (obj_id, report.night_id),
+        )
+        (user_det,) = cur.fetchone()
+        cur.execute(
+            "UPDATE relphot.detection SET superseded_by = %s WHERE det_id = %s",
+            (user_det, search_det),
+        )
+    test_conn.commit()
+
+    def links() -> dict[str, tuple[int, int | None]]:
+        test_conn.rollback()
+        with test_conn.cursor() as cur:
+            cur.execute(
+                "SELECT origin, det_id, superseded_by FROM relphot.detection "
+                "WHERE kind = 'transit'"
+            )
+            return {origin: (det_id, by) for origin, det_id, by in cur.fetchall()}
+
+    # the search event is superseded by the person's: re-created with a new id, still superseded
+    load_night(test_conn, root, settings=_SETTINGS)
+    found = links()
+    assert found["search"][0] != search_det
+    assert found == {"search": (found["search"][0], user_det), "user": (user_det, None)}
+
+    # "keep this" on the search event: the person's is superseded by it, and stays so
+    with test_conn.cursor() as cur:
+        cur.execute("UPDATE relphot.detection SET superseded_by = NULL WHERE origin = 'search'")
+        cur.execute(
+            "UPDATE relphot.detection SET superseded_by = %s WHERE origin = 'user'",
+            (found["search"][0],),
+        )
+    test_conn.commit()
+    load_night(test_conn, root, settings=_SETTINGS)
+    again = links()
+    assert again["search"][0] != found["search"][0]
+    assert again == {"search": (again["search"][0], None), "user": (user_det, again["search"][0])}
+
+    # the event moved by far more than half its duration: it is another event, the link is
+    # dropped with a warning and both are active
+    _edit_metrics(root, lambda sm: sm.__setitem__(
+        "transit_tc_bjd_tdb", sm["transit_tc_bjd_tdb"] + 0.2
+    ))
+    with caplog.at_level("WARNING", logger="relphot.db.load_night"):
+        load_night(test_conn, root, settings=_SETTINGS)
+    moved = links()
+    assert moved == {"search": (moved["search"][0], None), "user": (user_det, None)}
+    assert "both are active again" in caplog.text
+
+
 def test_reload_keeps_user_detections_and_the_objects_they_touch(test_conn, tmp_path) -> None:
     root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
     _write_night1(root)
@@ -856,6 +983,95 @@ def test_load_night_reload_cascades_transit_rows(test_conn, tmp_path) -> None:
         assert cur.fetchone() == (0,)
         cur.execute("SELECT count(*) FROM relphot.detection WHERE kind = 'transit'")
         assert cur.fetchone() == (1,)
+
+
+def test_reload_keeps_repeat_decisions_and_ephemeris_history_and_drops_links(
+    test_conn, tmp_path
+) -> None:
+    root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
+    _write_night1(root)
+    report = load_night(test_conn, root, settings=_SETTINGS)
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT det_id, obj_id FROM relphot.detection WHERE kind = 'transit'")
+        det_id, obj_id = cur.fetchone()
+        # a second event of the same object on the same night (a search detection: reloaded away)
+        cur.execute(
+            "INSERT INTO relphot.detection (obj_id, night_id, kind, tc_bjd_tdb) "
+            "VALUES (%s, %s, 'transit', 2460000.6) RETURNING det_id",
+            (obj_id, report.night_id),
+        )
+        (det_b,) = cur.fetchone()
+        det_a, det_b = sorted((det_id, det_b))
+        cur.execute(
+            "INSERT INTO relphot.repeat_link (det_a, det_b, obj_id, night_a, night_b, phys_ok, "
+            "linked) VALUES (%s, %s, %s, %s, %s, true, true)",
+            (det_a, det_b, obj_id, report.night_id, report.night_id),
+        )
+        cur.execute(
+            "INSERT INTO relphot.repeat_family (obj_id, family_key, n_members, member_night_ids) "
+            "VALUES (%s, 'k', 2, %s) RETURNING fam_id",
+            (obj_id, [report.night_id]),
+        )
+        (fam_id,) = cur.fetchone()
+        cur.execute(
+            "INSERT INTO relphot.repeat_family_member (fam_id, det_id) VALUES (%s, %s)",
+            (fam_id, det_a),
+        )
+        cur.execute(
+            "INSERT INTO relphot.repeat_ephemeris (fam_id, obj_id, family_key, alias_k, period, "
+            "tc0, status) VALUES (%s, %s, 'k', 1, 1.0, 2460000.5, 'allowed')",
+            (fam_id, obj_id),
+        )
+        cur.execute(
+            "INSERT INTO relphot.repeat_decision (obj_id, night_a, night_b, tc_a, tc_b, decision, "
+            "note) VALUES (%s, %s, %s, 2460000.5, 2460000.6, 'SAME', 'planet b')",
+            (obj_id, report.night_id, report.night_id),
+        )
+        cur.execute("SELECT * FROM relphot.repeat_decision")
+        decision_row = cur.fetchall()
+    test_conn.commit()
+
+    again = load_night(test_conn, root, settings=_SETTINGS)
+
+    assert again.night_id == report.night_id
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT * FROM relphot.repeat_decision")
+        assert cur.fetchall() == decision_row  # the person's decision is untouched
+        for table in ("repeat_link", "repeat_family_member", "repeat_family"):
+            cur.execute(f"SELECT count(*) FROM relphot.{table}")
+            assert cur.fetchone() == (0,)  # they go with the reloaded detections
+        cur.execute("SELECT count(*), count(fam_id) FROM relphot.repeat_ephemeris")
+        assert cur.fetchone() == (1, 0)  # kept as history until `db analyze` recomputes
+
+
+def test_reload_spares_an_orphan_object_that_only_has_a_repeat_decision(
+    test_conn, tmp_path
+) -> None:
+    root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
+    _write_night1(root)
+    report = load_night(test_conn, root, settings=_SETTINGS)
+    with test_conn.cursor() as cur:
+        for i, name in enumerate(("decided_only", "plain")):
+            cur.execute(
+                "INSERT INTO relphot.object (name, ra, dec) VALUES (%s, %s, 50.0) "
+                "RETURNING obj_id",
+                (name, 100.0 + i),
+            )
+            (obj_id,) = cur.fetchone()
+            if name == "decided_only":
+                cur.execute(
+                    "INSERT INTO relphot.repeat_decision "
+                    "(obj_id, night_a, night_b, tc_a, tc_b, decision) "
+                    "VALUES (%s, %s, %s, 1.0, 2.0, 'DIFFERENT')",
+                    (obj_id, report.night_id, report.night_id),
+                )
+    test_conn.commit()
+
+    load_night(test_conn, root, settings=_SETTINGS)  # a reload deletes star_night-less objects
+
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT name FROM relphot.object WHERE dec = 50.0 ORDER BY name")
+        assert [r[0] for r in cur.fetchall()] == ["decided_only"]
 
 
 def test_load_night_reload_is_idempotent(test_conn, tmp_path) -> None:
@@ -977,3 +1193,36 @@ def test_name_formatting_carries_59_999_seconds() -> None:
     deg = 10 + 30 / 60 + 59.99 / 3600
     assert _format_dec_dms(deg) == "+103100.0"
     assert _format_dec_dms(-deg) == "-103100.0"
+
+
+def test_load_night_links_frames_to_the_raw_inventory(test_conn, tmp_path) -> None:
+    with test_conn.cursor() as cur:
+        for i in range(5):
+            cur.execute(
+                "INSERT INTO relphot.raw_frame (archive, night_label, file_name, stem, raw_path, "
+                "frame_type) VALUES ('T80S', '20250101', %s, %s, %s, 'science')",
+                (f"frame{i:03d}.fits.fz", f"frame{i:03d}", f"/raw/frame{i:03d}.fits.fz"),
+            )
+    test_conn.commit()
+
+    root = tmp_path / "T80S_reduced" / "20250101" / "relphot"
+    _write_night1(root)
+    report = load_night(test_conn, root, settings=_SETTINGS)
+
+    with test_conn.cursor() as cur:
+        cur.execute(
+            "SELECT f.file_name, r.stem, r.relphot_state, r.status FROM relphot.frame f "
+            "JOIN relphot.raw_frame r ON r.raw_id = f.raw_id WHERE f.night_id = %s "
+            "ORDER BY f.frame_index",
+            (report.night_id,),
+        )
+        linked = cur.fetchall()
+    assert [row[1] for row in linked] == [f"frame{i:03d}" for i in range(5)]
+    assert [row[2] for row in linked] == ["kept"] * 4 + ["dropped"]
+    assert [row[3] for row in linked] == ["used"] * 4 + ["dropped_relphot"]
+
+    # a reload re-creates the frame rows and links them again
+    load_night(test_conn, root, settings=_SETTINGS)
+    with test_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM relphot.frame WHERE raw_id IS NOT NULL")
+        assert cur.fetchone() == (5,)

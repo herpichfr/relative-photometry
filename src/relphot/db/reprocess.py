@@ -10,8 +10,9 @@ worker, which runs on the host with the owner role like the loader, carries it o
   guess in ``guess`` (tie-calibrated magnitudes, and no per-night offsets, for a period beyond
   ``db.long_period_days``; see :func:`relphot.db.analyze._period_estimate`). It is verified
   against the literature period as usual and never changes the object's PERIOD: the web offers
-  an "Adopt as period" button. ``night_id`` set: only that night is used (no tie); NULL: all
-  of the object's nights.
+  an "Adopt as period" button. ``night_id`` set: only that night is used (no tie), even one a
+  person VAR-rejected (they asked for it); NULL: all of the object's nights but the VAR-rejected
+  ones (none left: the request fails).
 - ``kind = 'transit'``: the trapezoid fit of :func:`relphot.db.analyze._fit_transit_shape` (same
   window ``tc +/- max(1.5 w, w + 1 h)``, bounds and duration lower-limit rules) started at
   ``tc_guess`` / ``width_guess_h``. The result is a new ``transit_shape`` linked to a NEW
@@ -19,8 +20,15 @@ worker, which runs on the host with the owner role like the loader, carries it o
   ``tc_guess`` is never overwritten (its id is kept in the new detection's ``extra``). User
   detections take part in ``transit_match`` (events are never merged), survive a night reload
   (which deletes ``origin = 'search'`` only) and never set ``is_exop`` by themselves.
+  The new event SUPERSEDES the older events of that object and night that fit the same transit
+  (:func:`relphot.objflags.keep_transit_event`: centre times within half the longer duration;
+  ``detection.superseded_by``), converged or not; then the night's EXOP verdict is re-derived
+  from the active events, so the new event awaits its own review (the superseded events keep
+  their statuses, for the web's "keep this" button to swap back). A request whose fit does not
+  converge stores no event and supersedes nothing.
 
-Both kinds then rebuild the object's transit matches and refresh its summary fields.
+Both kinds then rebuild the object's transit matches and repeated-event families
+(:mod:`relphot.db.families`) and refresh its summary fields.
 
 Requests are worked off first-in first-out, one at a time; each is claimed in its own short
 transaction (``status = 'running'``, visible to the web at once) and carried out in a second one
@@ -54,8 +62,10 @@ from relphot.db.analyze import (
     _TransitDet,
     recompute_matches,
 )
+from relphot.db.families import update_families
 from relphot.db.refresh import refresh_objects
 from relphot.exceptions import ReprocessError
+from relphot.objflags import keep_transit_event, sync_night_exop_from_events
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +89,9 @@ class ReprocessReport:
 
 
 def _load_task(conn: psycopg.Connection, req: dict, settings: Settings) -> _ObjTask:
-    task = _fetch_chunk_data(conn, [req["obj_id"]], settings.db).get(req["obj_id"])
+    task = _fetch_chunk_data(conn, [req["obj_id"]], settings.db, settings.search).get(
+        req["obj_id"]
+    )
     if task is None:
         msg = f"object {req['obj_id']} not found"
         raise ReprocessError(msg)
@@ -95,14 +107,20 @@ def _restrict_to_night(task: _ObjTask, night_id: int) -> _ObjTask:
     if not nights:
         msg = f"night {night_id} has no stored light curve for this object"
         raise ReprocessError(msg)
-    # one night: no multi-night tie applies (input 'night', per-night-normalised flux)
-    return replace(task, nights=nights, tie=None, night_ties={})
+    # one night: no multi-night tie applies (input 'night', per-night-normalised flux); a person
+    # asking for this very night overrides its VAR rejection
+    return replace(
+        task, nights=nights, tie=None, night_ties={}, var_rejected_night_ids=frozenset()
+    )
 
 
 def _process_variable(conn: psycopg.Connection, req: dict, settings: Settings) -> dict:
     task = _load_task(conn, req, settings)
     if req["night_id"] is not None:
         task = _restrict_to_night(task, req["night_id"])
+    elif not task.var_nights():
+        msg = "every night of the object is VAR-rejected: no light curve for a period search"
+        raise ReprocessError(msg)
     est = _period_estimate(task, guess=req["period_guess"])
     if est is None:
         msg = "no usable data for a period search"
@@ -142,7 +160,7 @@ def _process_transit(conn: psycopg.Connection, req: dict, settings: Settings) ->
     tie_mags = [entry[0] for entry in task.night_ties.values()]
     tie_ref = float(np.mean(tie_mags)) if tie_mags else None
     start = _TransitDet(det_id=0, night_id=nd.night_id, tc=tc, depth=None, duration_h=width_h)
-    shape = _fit_transit_shape(nd, start, task.night_ties.get(nd.night_id), tie_ref)
+    shape = _fit_transit_shape(nd, start, task.night_ties.get(nd.night_id), tie_ref, task.search)
     if not shape["converged"]:
         msg = (
             f"the trapezoid fit did not converge ({shape['n_points']} points within "
@@ -176,9 +194,15 @@ def _process_transit(conn: psycopg.Connection, req: dict, settings: Settings) ->
         (det_id,) = cur.fetchone()
         shape["det_id"] = det_id
         cur.execute(_SHAPE_INSERT_SQL, _shape_values(obj_id, shape))
+        # the older events of this light curve that fit the same transit are superseded, and the
+        # night's EXOP verdict follows the events that are left active
+        _, _, changes = keep_transit_event(cur, det_id)
+        sync_night_exop_from_events(cur, {(obj_id, nd.night_id)})
+        superseded = sorted(i for i, by in changes.items() if by == det_id)
 
     return {
         "det_id": det_id, "search_det_id": search_det_id, "night_id": nd.night_id,
+        "superseded": superseded,
         **{
             key: shape[key] for key in (
                 "tc", "tc_err", "depth", "depth_err", "t14_h", "t14_err", "t14_lower_limit",
@@ -209,9 +233,11 @@ def process_request(conn: psycopg.Connection, req: dict, settings: Settings | No
     else:
         msg = f"unknown request kind {req['kind']!r}"
         raise ReprocessError(msg)
-    # both kinds: the object's matching-transit pairs and summary fields are brought up to date
+    # both kinds: the object's matching-transit pairs, repeated-event families and summary
+    # fields are brought up to date
     db = settings.db
     result["n_matches"] = recompute_matches(conn, req["obj_id"], db)
+    update_families(conn, [req["obj_id"]], db)
     refresh_objects(
         conn, [req["obj_id"]], bls_min_snr=db.bls_min_snr, ls_fap_threshold=db.ls_fap_threshold,
         class_multinight_kinds=db.class_multinight_kinds,

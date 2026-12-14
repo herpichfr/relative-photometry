@@ -63,7 +63,7 @@ def test_multinight_smoke(fits_files, tmp_path) -> None:
     assert npz_path.is_file()
     assert tie_csv.is_file()
     assert stars_path.is_file()
-    assert lc_path.is_file()
+    assert not lc_path.exists()  # the long-format table is opt-in (--lightcurves-table)
 
     from relphot.multinight import load_multinight
 
@@ -72,6 +72,35 @@ def test_multinight_smoke(fits_files, tmp_path) -> None:
     assert len(night_info) == 2
     assert tie.coef.shape[0] == 2
     assert mlc.mag.shape[0] == xmatch.ra.shape[0]
+
+
+def test_multinight_lightcurves_table_flag(fits_files, tmp_path) -> None:
+    """`--lightcurves-table` writes the long-format `_lightcurves` table that is off by default."""
+    night1_dir = tmp_path / "20250101" / "relphot"
+    night2_dir = tmp_path / "20250102" / "relphot"
+    _build_night(fits_files, night1_dir)
+    _build_night(fits_files, night2_dir)
+
+    config = tmp_path / "multinight.toml"
+    config.write_text("[multinight]\nmin_tie_stars = 5\n")
+
+    out_stem = tmp_path / "mn" / "mn_out"
+    (tmp_path / "mn").mkdir()
+
+    rc = main([
+        "multinight", str(night1_dir), str(night2_dir),
+        "--out", str(out_stem), "--config", str(config), "--format", "fits",
+        "--no-plot", "--lightcurves-table",
+    ])
+    assert rc == 0
+
+    assert out_stem.with_name(f"{out_stem.name}_stars.fits").is_file()
+    lc_path = out_stem.with_name(f"{out_stem.name}_lightcurves.fits")
+    assert lc_path.is_file()
+
+    from astropy.table import Table
+
+    assert "night_label" in Table.read(lc_path).colnames
 
 
 def test_multinight_requires_two_nights(fits_files, tmp_path) -> None:

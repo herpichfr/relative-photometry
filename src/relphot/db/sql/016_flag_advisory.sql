@@ -1,0 +1,15 @@
+-- relphot results database, schema version 16: advisory FLAGS bits of a light-curve epoch.
+--
+-- On an unguided night (ROBO43 20250909 drifts 380 px) PSF FLAGS bit 16 ("hot/dead/unstable pixel
+-- within 1 PSF FWHM of the source"; the pixels are excluded from the fit, the flux stays valid) no
+-- longer disqualifies a reference star or masks a light-curve epoch (relphot.flagrelax, the
+-- [flag_relax] setting). `relphot lightcurves` writes the relaxed bits of every kept epoch to the
+-- `flag_advisory` column of its light-curve table and `relphot db load-night` stores them here:
+-- the web marks those epochs as advisory.
+--
+-- flag_advisory: one value per epoch, parallel to frame_index: the relaxed FLAGS bits set at that
+-- epoch (0 = none, 16 = hot-pixel proximity). NULL = the night was not relaxed (every night loaded
+-- before this version, every T80S and guided ROBO43 night). Existing rows are untouched; the night's
+-- note ("unguided ROBO43: ... accepted, advisory") is `night.settings -> 'flag_relax'` (`active_bits`,
+-- `measured_drift_px`), written by the same load.
+ALTER TABLE relphot.lightcurve ADD COLUMN flag_advisory smallint[];

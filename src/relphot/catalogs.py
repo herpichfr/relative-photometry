@@ -17,7 +17,9 @@ response, or a catalogue this astroquery version does not know about:
   each master star, its nearest Gaia DR3 neighbour's own nearest *other*
   Gaia source within ``neighbour_radius_arcsec``, and the maximum transit
   depth that neighbour could dilute to (used for the ``NEIGHBOUR_BLEND`` vetting
-  flag in :mod:`relphot.transit_search`).
+  flag in :mod:`relphot.transit_search`). The Gaia positions are propagated with their
+  proper motions (:func:`propagate_gaia_positions`) from the Gaia DR3 reference epoch (J2016.0)
+  to the night's observation epoch before any match.
 
 Every fetcher takes a ``fetcher`` (or a lower-level astroquery call) as an
 injectable dependency, exactly like :mod:`relphot.variables`, so tests never
@@ -57,6 +59,7 @@ __all__ = [
     "is_disqualifying_variable_type",
     "match_known_planets",
     "match_known_variables",
+    "propagate_gaia_positions",
 ]
 
 _RA_COL = "ra_deg"
@@ -106,13 +109,22 @@ def _cache_path(cache_dir: Path, tag: str, ra_c: float, dec_c: float, radius_deg
 def _cached(
     cache_dir: Path, tag: str, ra_c: float, dec_c: float, radius_deg: float, fetch
 ) -> Table:
-    """Read-through ECSV cache around ``fetch()`` (a zero-argument callable)."""
+    """Read-through ECSV cache around ``fetch()`` (a zero-argument callable).
+
+    An empty result is never written, and a header-only cache file is a miss (re-queried): an
+    empty reply is far more often a mirror outage than a genuinely empty cone, and caching it
+    would make every later run of that field silently find nothing.
+    """
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = _cache_path(cache_dir, tag, ra_c, dec_c, radius_deg)
     if path.is_file():
-        return Table.read(path, format="ascii.ecsv")
+        cached = Table.read(path, format="ascii.ecsv")
+        if len(cached):
+            return cached
+        logger.info("ignoring empty cache file %s; re-querying", path.name)
     table = fetch()
-    table.write(path, format="ascii.ecsv", overwrite=True)
+    if len(table):
+        table.write(path, format="ascii.ecsv", overwrite=True)
     return table
 
 
@@ -160,25 +172,37 @@ def _standardise_variable_table(table: Table) -> Table | None:
     return out
 
 
-def _query_vizier_detailed(catalog: str, ra_c: float, dec_c: float, radius_deg: float) -> Table:
+def _query_vizier_detailed(
+    catalog: str, ra_c: float, dec_c: float, radius_deg: float, vizier_kwargs: dict
+) -> Table:
     from astropy import units as u
     from astropy.coordinates import SkyCoord
     from astroquery.vizier import Vizier
 
-    vizier = Vizier(columns=["**"], row_limit=-1)
+    vizier = Vizier(columns=["**"], row_limit=-1, **vizier_kwargs)
     centre = SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg)
-    result = vizier.query_region(centre, radius=radius_deg * u.deg, catalog=catalog)
+    # cache=False: astroquery would otherwise cache an empty mirror reply on disk and every later
+    # run would reread it; relphot keeps its own ECSV cache of the good, non-empty reply.
+    result = vizier.query_region(
+        centre, radius=radius_deg * u.deg, catalog=catalog, cache=False
+    )
 
-    empty = Table(
+    parts = []
+    if result is not None:
+        parts = [
+            t for table in result for t in [_standardise_variable_table(table)] if t is not None
+        ]
+    if parts:
+        return vstack(parts, metadata_conflicts="silent")
+    logger.warning(
+        "VizieR %s returned 0 rows within %.4f deg of (%.4f, %.4f); not cached "
+        "(mirror outage, or a genuinely empty cone)",
+        catalog, radius_deg, ra_c, dec_c,
+    )
+    return Table(
         names=[_RA_COL, _DEC_COL, "name", "var_type", "period_days"],
         dtype=[np.float64, np.float64, str, str, np.float64],
     )
-    if result is None or len(result) == 0:
-        return empty
-    parts = [t for table in result for t in [_standardise_variable_table(table)] if t is not None]
-    if not parts:
-        return empty
-    return vstack(parts, metadata_conflicts="silent")
 
 
 def fetch_known_variables_detailed(
@@ -195,7 +219,9 @@ def fetch_known_variables_detailed(
     for catalog in catalogs:
         table = _cached(
             cache_dir, f"varmeta_{catalog}", ra_c, dec_c, radius_deg,
-            lambda catalog=catalog: _query_vizier_detailed(catalog, ra_c, dec_c, radius_deg),
+            lambda catalog=catalog: _query_vizier_detailed(
+                catalog, ra_c, dec_c, radius_deg, settings.variable.vizier_kwargs()
+            ),
         )
         if len(table):
             tables.append(table)
@@ -292,14 +318,50 @@ def match_known_variables(
     return VariableMatchResult(matched, name, var_type, period)
 
 
+#: Columns requested from the NASA Exoplanet Archive ``toi`` table.
+_TOI_SELECT = "toi,pl_orbper,pl_trandep,ra,dec"
+
+
+def _toi_box_where(ra_c: float, dec_c: float, radius_deg: float) -> str:
+    """ADQL ``where`` clause for the dec/RA box enclosing the cone.
+
+    The RA half-width is ``asin(sin r / cos dec_c)`` (the exact RA extent of the cone), the
+    clause wraps through RA 0/360 with an ``or``, and the RA restriction is dropped when the
+    cone contains a pole. The box is a superset: the caller cuts the cone locally.
+    """
+    dec_lo = max(dec_c - radius_deg, -90.0)
+    dec_hi = min(dec_c + radius_deg, 90.0)
+    clauses = [f"dec >= {dec_lo:.6f}", f"dec <= {dec_hi:.6f}"]
+    sin_ratio = np.sin(np.radians(radius_deg)) / max(np.cos(np.radians(dec_c)), 1e-9)
+    if dec_c - radius_deg > -90.0 and dec_c + radius_deg < 90.0 and sin_ratio < 1.0:
+        half = float(np.degrees(np.arcsin(sin_ratio))) + 1e-6
+        ra_c = ra_c % 360.0
+        lo, hi = ra_c - half, ra_c + half
+        if lo >= 0.0 and hi <= 360.0:
+            clauses += [f"ra >= {lo:.6f}", f"ra <= {hi:.6f}"]
+        else:
+            clauses.append(f"(ra >= {lo % 360.0:.6f} or ra <= {hi % 360.0:.6f})")
+    return " and ".join(clauses)
+
+
 def _query_exoplanet_archive(
     table_name: str, ra_c: float, dec_c: float, radius_deg: float
 ) -> Table:
     from astroquery.ipac.nexsci.nasa_exoplanet_archive import NasaExoplanetArchive
 
-    result = NasaExoplanetArchive.query_region(
-        table=table_name, coordinates=f"{ra_c} {dec_c}", radius=f"{radius_deg} deg"
-    )
+    if table_name == "toi":
+        # query_region builds its cone on an HTM index column that the toi table lacks (the
+        # service answers ORA-00904: 'HTM20'), so query a dec/RA box and cut the cone locally.
+        result = NasaExoplanetArchive.query_criteria(
+            table="toi",
+            select=_TOI_SELECT,
+            where=_toi_box_where(ra_c, dec_c, radius_deg),
+            cache=False,
+        )
+    else:
+        result = NasaExoplanetArchive.query_region(
+            table=table_name, coordinates=f"{ra_c} {dec_c}", radius=f"{radius_deg} deg"
+        )
     out = Table()
     n = len(result) if result is not None else 0
     if n == 0:
@@ -316,6 +378,7 @@ def _query_exoplanet_archive(
         out["period_days"] = _safe_col(result, "pl_orbper", n)
         out["depth"] = _safe_col(result, "pl_trandep", n) / 1e6  # ppm -> fraction
         out["is_toi"] = np.ones(n, dtype=bool)
+        return _cut_cone(out, ra_c, dec_c, radius_deg)
     else:
         out["name"] = np.asarray(result["pl_name"], dtype=str)
         out["period_days"] = _safe_col(result, "pl_orbper", n)
@@ -426,41 +489,226 @@ def match_known_planets(
     return PlanetMatchResult(matched, name, period, depth, is_toi)
 
 
+_GAIA_CHUNK_DEG = 0.3  # a ~1 deg Gaia cone (~2.3M rows) is cut off by the CfA mirror (~60 s)
+_GAIA_RETRIES = 5
+# each box is widened by this on every side: VizieR boxes leave ~1" gaps between RA neighbours
+_GAIA_PAD_DEG = 0.01
+
+
+def _gaia_chunks(ra_c: float, dec_c: float, radius_deg: float, chunk_deg: float = _GAIA_CHUNK_DEG):
+    """``[(ra, dec, side_deg), ...]``: square VizieR boxes (true-angle side <= chunk_deg) tiling
+    the cone's bounding square; boxes wholly outside the cone are dropped."""
+    n = max(1, int(np.ceil(2.0 * radius_deg / chunk_deg)))
+    side = 2.0 * radius_deg / n
+    offs = (np.arange(n) + 0.5) * side - radius_deg
+    reach = radius_deg + side * np.sqrt(0.5)
+    out = []
+    for dy in offs:
+        dec = dec_c + float(dy)
+        cos_dec = max(float(np.cos(np.radians(dec))), 1e-3)
+        for dx in offs:
+            if np.hypot(dx, dy) <= reach:
+                out.append(((ra_c + float(dx) / cos_dec) % 360.0, dec, side))
+    return out
+
+
+#: Cache-file tag. Renamed from ``gaia_neighbours`` when the proper-motion columns were added: the
+#: old files lack them and must never be read (neither tag is a prefix of the other, so the
+#: superset glob in :func:`_superset_gaia_cache` cannot pick the old files up either).
+_GAIA_TAG = "gaia_dr3_pm"
+#: An interior box (wholly inside the cone) with fewer rows than this fraction of the median
+#: interior box is taken as a truncated mirror reply and re-queried.
+_GAIA_MIN_BOX_FRACTION = 0.1
+
+
+def _angular_sep_deg(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
+    v1 = unit_vectors(np.array([ra1]), np.array([dec1]))[0]
+    v2 = unit_vectors(np.array([ra2]), np.array([dec2]))[0]
+    return float(np.degrees(2.0 * np.arcsin(min(1.0, np.linalg.norm(v1 - v2) / 2.0))))
+
+
+def _superset_gaia_cache(
+    cache_dir: Path, ra_c: float, dec_c: float, radius_deg: float
+) -> Path | None:
+    """A cached Gaia cone (``gaia_dr3_pm_<ra>_<dec>_<r>.ecsv``) that contains the requested
+    cone, the one with the largest margin; ``None`` when there is none. The margin must exceed the
+    4-decimal rounding of the cache key (2e-4 deg)."""
+    best: tuple[float, Path] | None = None
+    prefix = _GAIA_TAG + "_"
+    for path in cache_dir.glob(prefix + "*.ecsv"):
+        try:
+            ra0, dec0, r0 = (float(v) for v in path.stem[len(prefix):].rsplit("_", 2))
+        except ValueError:
+            continue
+        margin = r0 - (_angular_sep_deg(ra_c, dec_c, ra0, dec0) + radius_deg)
+        if margin >= 2e-4 and (best is None or margin > best[0]):
+            best = (margin, path)
+    return None if best is None else best[1]
+
+
+def _cut_cone(table: Table, ra_c: float, dec_c: float, radius_deg: float) -> Table:
+    centre_vec = unit_vectors(np.array([ra_c]), np.array([dec_c]))[0]
+    vec = unit_vectors(np.asarray(table[_RA_COL]), np.asarray(table[_DEC_COL]))
+    chord = np.linalg.norm(vec - centre_vec, axis=1)
+    return table[chord <= 2.0 * np.sin(np.radians(radius_deg) / 2.0)]
+
+
+def _filled_float(col) -> np.ndarray:
+    """A (possibly masked) table column as a float64 array, masked entries as NaN."""
+    return np.ma.filled(np.ma.asarray(col).astype(np.float64), np.nan)
+
+
 def fetch_gaia_neighbours(
     ra_c: float, dec_c: float, radius_deg: float, settings: Settings
 ) -> Table:
-    """Gaia DR3 sources (``ra_deg``, ``dec_deg``, ``gaia_id``, ``gmag``) within ``radius_deg``.
+    """Gaia DR3 sources within ``radius_deg``: ``ra_deg``, ``dec_deg`` (epoch J2016.0), ``gaia_id``,
+    ``gmag``, and the proper motions ``pmra`` (mas/yr, already multiplied by cos dec, as Gaia
+    gives it) and ``pmdec`` (mas/yr), NaN where Gaia has none (2-parameter solutions).
 
     Queried from ``settings.search.gaia_catalog`` via VizieR. Cached under
-    ``settings.search.cache_dir``. Requires ``astroquery``.
+    ``settings.search.cache_dir``. Requires ``astroquery``. A cached cone that contains the
+    requested one is cut instead of querying VizieR; mirror replies that are empty or far below
+    the median box count are re-queried and never cached.
     """
     cache_dir = Path(settings.search.cache_dir).expanduser()
 
     def _fetch() -> Table:
+        superset = _superset_gaia_cache(cache_dir, ra_c, dec_c, radius_deg)
+        if superset is not None:
+            logger.info(
+                "Gaia neighbours: cut from the cached cone %s (no VizieR query)", superset.name
+            )
+            cached = Table.read(superset, format="ascii.ecsv")
+            return _cut_cone(cached, ra_c, dec_c, radius_deg)
+
+        import time
+
         from astropy import units as u
         from astropy.coordinates import SkyCoord
         from astroquery.vizier import Vizier
 
-        vizier = Vizier(columns=["RA_ICRS", "DE_ICRS", "Source", "Gmag"], row_limit=-1)
-        centre = SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg)
-        result = vizier.query_region(
-            centre, radius=radius_deg * u.deg, catalog=settings.search.gaia_catalog
+        vizier = Vizier(
+            columns=["RA_ICRS", "DE_ICRS", "Source", "Gmag", "pmRA", "pmDE"], row_limit=-1,
+            **settings.variable.vizier_kwargs(),
         )
-        empty = Table(
-            names=[_RA_COL, _DEC_COL, "gaia_id", "gmag"],
-            dtype=[np.float64, np.float64, str, np.float64],
-        )
-        if result is None or len(result) == 0:
-            return empty
-        table = result[0]
+
+        def _query(centre, **geometry):
+            for attempt in range(_GAIA_RETRIES):
+                try:
+                    # cache=False: astroquery would otherwise cache a bad (empty or truncated)
+                    # mirror reply on disk and every retry -- and every later run -- would reread
+                    # it; relphot keeps its own ECSV cache of the good, complete cone.
+                    res = vizier.query_region(
+                        centre, catalog=settings.search.gaia_catalog, cache=False, **geometry
+                    )
+                    if res is None or len(res) == 0 or len(res[0]) == 0:
+                        raise RuntimeError("empty Gaia VizieR reply")
+                    return res
+                except Exception:
+                    if attempt == _GAIA_RETRIES - 1:
+                        raise
+                    logger.warning(
+                        "Gaia VizieR chunk failed (attempt %d), retrying",
+                        attempt + 1,
+                        exc_info=True,
+                    )
+                    time.sleep(30.0 * (attempt + 1))
+
+        if abs(dec_c) + radius_deg > 85.0:  # near a pole the box grid is invalid: one cone
+            results = [
+                _query(SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg), radius=radius_deg * u.deg)
+            ]
+        else:
+            def _box_query(r, d, s):
+                return _query(
+                    SkyCoord(ra=r * u.deg, dec=d * u.deg),
+                    width=(s + 2 * _GAIA_PAD_DEG) * u.deg,
+                    height=(s + 2 * _GAIA_PAD_DEG) * u.deg,
+                )
+
+            boxes = _gaia_chunks(ra_c, dec_c, radius_deg)
+            results = [_box_query(r, d, s) for r, d, s in boxes]
+            counts = [len(res[0]) for res in results]
+            interior = [
+                i for i, (r, d, s) in enumerate(boxes)
+                if _angular_sep_deg(ra_c, dec_c, r, d) + s * np.sqrt(2.0) / 2.0 <= radius_deg
+            ]
+            if len(interior) >= 3:
+                med = float(np.median([counts[i] for i in interior]))
+                threshold = _GAIA_MIN_BOX_FRACTION * med
+                for i in interior:
+                    for attempt in range(_GAIA_RETRIES):
+                        if counts[i] >= threshold:
+                            break
+                        logger.warning(
+                            "Gaia box %d returned %d rows (median %d): re-querying",
+                            i, counts[i], med,
+                        )
+                        if attempt:
+                            time.sleep(30.0 * attempt)
+                        results[i] = _box_query(*boxes[i])
+                        counts[i] = len(results[i][0])
+                    if counts[i] < threshold:
+                        raise RuntimeError(
+                            f"Gaia box {i} returned {counts[i]} rows, median interior box "
+                            f"{med:g}: truncated VizieR reply"
+                        )
+        parts = [res[0] for res in results if res is not None and len(res) > 0]
+        if not parts:
+            # a Gaia field is never empty: raise so an empty reply is not cached
+            raise RuntimeError("Gaia VizieR query returned no rows")
+        table = vstack(parts, metadata_conflicts="silent")
         out = Table()
         out[_RA_COL] = np.asarray(table["RA_ICRS"], dtype=np.float64)
         out[_DEC_COL] = np.asarray(table["DE_ICRS"], dtype=np.float64)
         out["gaia_id"] = np.asarray(table["Source"], dtype=str)
         out["gmag"] = np.asarray(table["Gmag"], dtype=np.float64)
-        return out
+        out["pmra"] = _filled_float(table["pmRA"])
+        out["pmdec"] = _filled_float(table["pmDE"])
+        _, first = np.unique(out["gaia_id"], return_index=True)  # boxes overlap at their edges
+        out = out[np.sort(first)]
+        return _cut_cone(out, ra_c, dec_c, radius_deg)  # the original cone
 
-    return _cached(cache_dir, "gaia_neighbours", ra_c, dec_c, radius_deg, _fetch)
+    return _cached(cache_dir, _GAIA_TAG, ra_c, dec_c, radius_deg, _fetch)
+
+
+def propagate_gaia_positions(
+    ra_deg: np.ndarray,
+    dec_deg: np.ndarray,
+    pmra_masyr: np.ndarray,
+    pmdec_masyr: np.ndarray,
+    epoch_jyear: float,
+    ref_epoch_jyear: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Linearly propagate positions by their proper motion from ``ref_epoch_jyear`` to
+    ``epoch_jyear`` (Julian years), returning ``(ra_deg, dec_deg)``.
+
+    ``pmra_masyr`` is ``mu_alpha*`` (already times cos dec, as Gaia gives it) and
+    ``pmdec_masyr`` is ``mu_delta``, both in mas/yr. Sources with a non-finite proper motion
+    (Gaia 2-parameter solutions) keep their position. RA is wrapped to ``[0, 360)`` and Dec
+    clipped to ``[-90, 90]``; ``cos(dec)`` is floored at ``1e-6`` near the poles.
+    """
+    ra = np.asarray(ra_deg, dtype=np.float64)
+    dec = np.asarray(dec_deg, dtype=np.float64)
+    pmra = np.asarray(pmra_masyr, dtype=np.float64)
+    pmdec = np.asarray(pmdec_masyr, dtype=np.float64)
+    dt = float(epoch_jyear) - float(ref_epoch_jyear)
+    ok = np.isfinite(pmra) & np.isfinite(pmdec)
+    cos_dec = np.clip(np.cos(np.radians(dec)), 1e-6, None)
+    dra = np.where(ok, pmra, 0.0) * dt / 3.6e6 / cos_dec
+    ddec = np.where(ok, pmdec, 0.0) * dt / 3.6e6
+    return (ra + dra) % 360.0, np.clip(dec + ddec, -90.0, 90.0)
+
+
+def _night_epoch_jyear(night: MatchedNight) -> float:
+    """Mean of the finite frame ``jd_utc`` as a Julian year; NaN when there is none."""
+    jd = np.array(
+        [getattr(meta, "jd_utc", np.nan) for meta in night.frame_meta], dtype=np.float64
+    )
+    jd = jd[np.isfinite(jd)]
+    if jd.size == 0:
+        return float("nan")
+    return 2000.0 + (float(jd.mean()) - 2451545.0) / 365.25
 
 
 class NeighbourDilutionResult:
@@ -488,6 +736,13 @@ def compute_neighbour_dilution(
     their Gmag difference -- an observed depth below this is achievable by a
     100%-deep eclipse on the neighbour alone, diluted by the star's own flux
     (see ``NEIGHBOUR_BLEND`` in :mod:`relphot.transit_search`).
+
+    The Gaia positions are propagated with their proper motions from
+    ``settings.search.gaia_ref_epoch_jyear`` to the night's mean observation epoch (the mean of
+    the finite frame ``jd_utc``) before both matches, so a high-proper-motion star is matched
+    to its own Gaia source and not to a companion that sits nearer its J2016.0 position. A
+    table without ``pmra``/``pmdec`` columns, or a night without a finite frame time, is
+    matched unpropagated (with a warning).
     """
     n = night.n_stars
     gaia_id = np.full(n, "", dtype=object)
@@ -514,7 +769,29 @@ def compute_neighbour_dilution(
     if table is None or len(table) < 2:
         return NeighbourDilutionResult(gaia_id, has_neighbour, sep, max_depth)
 
-    gaia_vec = unit_vectors(np.asarray(table[_RA_COL]), np.asarray(table[_DEC_COL]))
+    gaia_ra = np.asarray(table[_RA_COL], dtype=np.float64)
+    gaia_dec = np.asarray(table[_DEC_COL], dtype=np.float64)
+    ref_epoch = settings.search.gaia_ref_epoch_jyear
+    epoch = _night_epoch_jyear(night)
+    has_pm = "pmra" in table.colnames and "pmdec" in table.colnames
+    if has_pm and np.isfinite(epoch):
+        pmra = np.asarray(table["pmra"], dtype=np.float64)
+        pmdec = np.asarray(table["pmdec"], dtype=np.float64)
+        gaia_ra, gaia_dec = propagate_gaia_positions(
+            gaia_ra, gaia_dec, pmra, pmdec, epoch, ref_epoch
+        )
+        logger.info(
+            "Gaia positions propagated from J%.1f to J%.3f (%d of %d sources with pm)",
+            ref_epoch, epoch, int(np.count_nonzero(np.isfinite(pmra) & np.isfinite(pmdec))),
+            len(table),
+        )
+    else:
+        logger.warning(
+            "Gaia positions not propagated to the observation epoch (%s); matching at J%.1f",
+            "no proper motions in the Gaia table" if not has_pm else "no finite frame jd_utc",
+            ref_epoch,
+        )
+    gaia_vec = unit_vectors(gaia_ra, gaia_dec)
     gaia_gmag = np.asarray(table["gmag"], dtype=np.float64)
     gaia_tree = cKDTree(gaia_vec)
 

@@ -25,6 +25,7 @@ __all__ = [
     "ComparisonSettings",
     "DbSettings",
     "DecorrelationSettings",
+    "FlagRelaxSettings",
     "LightcurveSettings",
     "MultiNightSettings",
     "ReferenceSettings",
@@ -76,6 +77,14 @@ class CatalogSettings:
 
     #: Name of the BinTableHDU holding the source catalogue in a FITS file.
     hdu_name: str = "CATALOG"
+    #: Which photometry the catalogues hold: ``"standard"`` (robo43 ``photometry``: sources
+    #: detected and centroided on every frame) or ``"forced"`` (robo43 ``forced``: fixed sky
+    #: positions, same columns). In ``"forced"`` mode each input path is mapped to its frame's
+    #: forced catalogue (``*_proc_forced_catalog.csv``, else the ``forced_hdu_name`` extension of
+    #: ``*_proc.fits``). Saved with the night, so a ``night.npz`` records which one it holds.
+    photometry: str = "standard"
+    #: BinTableHDU of the forced catalogue in a FITS file (robo43 ``forced --fits-ext``).
+    forced_hdu_name: str = "CATALOG_FORCED"
     #: Cross-match radius, in arcsec, used by relphot.match.
     match_radius_arcsec: float = 1.0
     #: Minimum fraction of frames a star must appear in to be kept.
@@ -126,7 +135,7 @@ class VariableSettings:
     """Known-variable-star cross-match, used to exclude reference candidates.
 
     ``catalogs`` are VizieR catalogue identifiers queried through
-    ``astroquery.vizier`` (an optional dependency -- see the ``variables``
+    ``astroquery.vizier`` from ``vizier_server`` (an optional dependency -- see the ``variables``
     extra); ``extra_catalogs`` appends further VizieR IDs (e.g. OGLE for
     Magellanic fields) without displacing the defaults. Results are cached
     per (catalogue, rounded field centre, radius) as ECSV under
@@ -142,6 +151,16 @@ class VariableSettings:
     extra_catalogs: tuple[str, ...] = ()
     match_radius_arcsec: float = 2.0
     cache_dir: str = "~/.cache/relphot/variables"
+    #: VizieR host used by EVERY relphot VizieR query (known variables here, the Gaia neighbour
+    #: query of relphot.catalogs). The CDS main server vizier.cds.unistra.fr has answered HTTP 404
+    #: on /viz-bin/* since 2026-11-23; the CfA mirror answers.
+    vizier_server: str = "vizier.cfa.harvard.edu"
+    #: Read timeout, seconds, of one VizieR request (astroquery's default is 60).
+    vizier_timeout_s: float = 300.0
+
+    def vizier_kwargs(self) -> dict[str, object]:
+        """Keyword arguments for ``astroquery.vizier.Vizier(...)``."""
+        return {"vizier_server": self.vizier_server, "timeout": self.vizier_timeout_s}
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,6 +339,44 @@ class ReferenceSettings:
     #: Maximum iterations for per-star outlier rejection loop.
     star_reject_iter: int = 5
     method: str = "weighted_fixed_mean"
+    #: Per-frame quality cut (:func:`relphot.reference.assess_frame_quality`): ``"auto"`` applies
+    #: it to forced photometry only (a forced catalogue has the same sources in every frame, so
+    #: the fixed-star-set rule above never drops a frame there), ``"on"`` to every night,
+    #: ``"off"`` never. The metrics are always computed and written to ``<stem>_frames.csv``.
+    frame_quality: str = "auto"
+    #: A frame is cut when a one-sided robust z (median/MAD over the night's frames) of its
+    #: ensemble scatter, FWHM or sky level (high), or transparency (low, against a quadratic
+    #: trend in time), exceeds this ...
+    frame_quality_sigma: float = 3.0
+    #: ... and the metric is also off by at least this fraction (scatter and FWHM above, flux
+    #: below the median / trend): a very uniform night has a tiny MAD and must not cut frames
+    #: over a few percent.
+    frame_quality_min_excess: float = 0.05
+    #: At most this fraction of the frames is cut by the quality rule (worst first), and never
+    #: more than ``max_dropped_frame_fraction`` in total.
+    frame_quality_max_fraction: float = 0.15
+    #: Nights shorter than this many frames are not cut (a median/MAD needs a sample).
+    frame_quality_min_frames: int = 10
+    #: Ensemble for the metrics: at most this many of the brightest reference candidates that
+    #: are valid in at least 90 % of the frames.
+    frame_quality_max_stars: int = 4000
+
+    def __post_init__(self) -> None:
+        if self.frame_quality not in ("auto", "on", "off"):
+            msg = (
+                "reference.frame_quality must be 'auto', 'on' or 'off', "
+                f"got {self.frame_quality!r}"
+            )
+            raise ConfigError(msg)
+        if not 0.0 <= self.frame_quality_max_fraction <= 1.0:
+            msg = (
+                "reference.frame_quality_max_fraction must be in [0, 1], "
+                f"got {self.frame_quality_max_fraction!r}"
+            )
+            raise ConfigError(msg)
+        if not self.frame_quality_sigma > 0.0:
+            msg = f"reference.frame_quality_sigma must be > 0, got {self.frame_quality_sigma!r}"
+            raise ConfigError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,7 +400,11 @@ class ComparisonSettings:
     min_comparison_stars: int = 5
     clip_sigma: float = 3.0
     max_iter: int = 5
-    ensemble_statistic: str = "weighted_clipped_mean"
+    #: Per-epoch ensemble of the comparison stars' normalised fluxes: ``"median"`` (target
+    #: light curve = target / median of the comparison stars, error of the median =
+    #: sqrt(pi/2) * MAD / sqrt(n)) or ``"weighted_clipped_mean"`` (inverse-variance mean
+    #: with sigma clipping).
+    ensemble_statistic: str = "median"
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,10 +491,13 @@ class DbSettings:
     assumed_zp: float = 20.0
     #: Measured zero point (mag) per telescope, used instead of ``assumed_zp`` for a night with
     #: no Gaia calibration (``zp_source = 'measured'``). Keys are ``night.telescope`` exactly as
-    #: stored (``'T80S'``, ``'ROBO43'``). T80S 27.85: median of Gaia DR3 G minus relphot
-    #: magnitude for 200 bright isolated T80S stars (MAD-sigma 0.12); relphot magnitudes are per
-    #: 90 s exposure in the R band, matched to G at the star's best aperture with no aperture
-    #: correction. A ``telescope_zp`` in a settings file replaces this table as a whole.
+    #: stored (``'T80S'``, ``'ROBO43'``). T80S 27.85 is the median of Gaia DR3 G minus
+    #: relphot magnitude over bright isolated stars, deliberately kept on the Gaia G scale for a
+    #: uniform magnitude scale across telescopes. T80S filter is S-PLUS rSDSS (not Bessell R).
+    #: The rSDSS AB zero point measured 2026-09-30 from Gaia XP synthetic photometry is
+    #: 27.846 ± 0.004 (colour slope ~0); the G-based value carries a colour term of about
+    #: -0.038 mag per mag of BP-RP (±0.04 mag between BP-RP 0 and 2). A ``telescope_zp`` in a
+    #: settings file replaces this table as a whole.
     telescope_zp: dict[str, float] = field(default_factory=lambda: {"T80S": 27.85})
     #: Cross-candidate check of one night's transit events (``relphot db analyze``): time window
     #: of a pair of events, as a fraction of the shorter T14 (the window is the largest of this,
@@ -450,8 +514,93 @@ class DbSettings:
     #: with it (same centre time within the window, similar T14 and depth) ...
     coincidence_min_similar: int = 3
     #: ... and the binomial probability of that many coincidences by chance (events spread
-    #: uniformly over the night) is below this.
-    coincidence_max_p: float = 1e-3
+    #: uniformly over the night) is below this. 5e-2 (1e-3 until 2026-10): a night with ~150
+    #: events within ~2 h has a high chance expectation, and the look-alikes of a systematic
+    #: then have p between 1e-3 and 1 (T80S 20251222: 62 of 71 unrejected events had >= 3).
+    coincidence_max_p: float = 5e-2
+    #: Automatic rejection of per-night search transit events from their stored shape
+    #: (``relphot db analyze``, :mod:`relphot.db.coincidence`; reasons unioned with the
+    #: coincidence veto, a person's status always wins): NO_DIP when the converged trapezoid
+    #: depth is below ``auto_nodip_depth`` ...
+    auto_nodip_depth: float = 1e-3
+    #: ... NO_BASELINE when a converged fit has fewer than ``auto_nobaseline_min_epochs`` epochs
+    #: outside the fitted trapezoid and a depth above ``auto_nobaseline_min_depth`` (the baseline
+    #: is then extrapolated, not measured). (EDGE_OUTLIER, the third rule, has no threshold: an
+    #: edge outlier excluded from the fit that was the only data beyond the search box on its side.)
+    auto_nobaseline_min_epochs: int = 5
+    auto_nobaseline_min_depth: float = 0.2
+    #: VARIABILITY (:mod:`relphot.dip_variability`), the fourth automatic rule: a search event of a
+    #: star with a CATALOGUE period (and no planet-catalogue row: a known planet host is never
+    #: judged) is rejected when that period explains the dip. Phase test: the star's other nights
+    #: folded at the period cover at least ``auto_var_phase_cov_min`` of the epochs inside the
+    #: event window, predict at least ``auto_var_phase_ratio_min`` of the observed depth and
+    #: beat a flat baseline in the window ...
+    auto_var_phase_cov_min: float = 0.8
+    auto_var_phase_ratio_min: float = 0.7
+    #: ... or repeat test: other search events of the star on other nights fall at multiples of
+    #: the period (or odd multiples of half of it) from this one and the probability of that many
+    #: matches by chance is at most ``auto_var_repeat_p_max``.
+    auto_var_repeat_p_max: float = 0.01
+    #: PSF_SYSTEMATIC (:mod:`relphot.db.lc_rules`): a search event whose light curve follows the
+    #: per-frame PSF width (``psf_fwhm`` of ``<night dir>/psf/psf_faint_zp.csv``; a night without
+    #: that file is not judged) is rejected when the absolute Pearson correlation of the light
+    #: curve with it is at least ``auto_psf_corr_min`` or when fewer than ``auto_psf_retained_max``
+    #: of the dip's delta chi2 survives a regression on it (plus a constant) ...
+    auto_psf_enabled: bool = True
+    auto_psf_corr_min: float = 0.8
+    auto_psf_retained_max: float = 0.1
+    #: ... judged only with at least this many epochs that have a PSF width.
+    auto_psf_min_epochs: int = 10
+    #: DATA_GAP (:mod:`relphot.db.lc_rules`): a gap is a pause between two consecutive kept
+    #: frames longer than ``auto_gap_cadences`` median cadences and ``auto_gap_min_minutes``; a
+    #: search event whose window overlaps a gap and has fewer than ``auto_gap_min_side_epochs``
+    #: epochs before it or after it (ingress or egress in the gap) is rejected.
+    auto_gap_enabled: bool = True
+    auto_gap_cadences: float = 3.0
+    auto_gap_min_minutes: float = 15.0
+    auto_gap_min_side_epochs: int = 1
+    #: KNOWN_VARIABLE (:mod:`relphot.db.coincidence`): on the nights of these telescopes (upper-case
+    #: ``relphot.night.telescope``; empty: the rule is off) a search transit event of a star a
+    #: literature catalogue lists as a variable (a ``catalog_match`` row of no planet catalogue with
+    #: a type of ``search.disqualifying_variable_types``) is auto-rejected: T80S cannot tell
+    #: variability from VAR+EXOP apart, so its EXOP search ignores known variables, while the other
+    #: telescopes keep the EXOP search on variables (user decision 2026-10-21). A known planet host
+    #: is never rejected ...
+    auto_known_var_telescopes: tuple[str, ...] = ("T80S",)
+    #: ... nor is a star whose disqualifying catalogue types are all long-period-variable types (a
+    #: ``|``-separated token of the type, ``:`` stripped, equal to one of these): their variability
+    #: is not significant in a night's window, so the EXOP search keeps them. A star that is also of
+    #: another disqualifying type (e.g. an eclipsing binary) is still rejected.
+    auto_known_var_lpv_types: tuple[str, ...] = (
+        "LPV", "M", "SR", "SRA", "SRB", "SRC", "SRD", "SRS", "L", "LB", "LC",
+    )
+    #: Repeated transit events of one object (``relphot db analyze``, :mod:`relphot.db.families`):
+    #: two eligible events are linked when both the depth / T14 / ingress match probability and the
+    #: probability of a common trapezoid (joint refit of their light curves) are at least this.
+    repeat_p_min: float = 0.05
+    #: Systematic floor on the T14 difference of a link, as a fraction of the mean T14 (the
+    #: ``match_t14_sys_frac`` of the stored ``transit_match`` rows is left at 0).
+    repeat_t14_sys_frac: float = 0.05
+    #: Stellar density (g/cm^3) of the densest star a transit may belong to: the period must be
+    #: at least ``pi^2 G rho T14^3 / 3`` (central transit) for the longest member T14, else the
+    #: period alias is 'vetoed_density'.
+    repeat_rho_max_cgs: float = 5.0
+    #: Whether the events of a loose night (``mn_run.loose_night_ids``) may be family members.
+    #: They are then flagged ``involves_loose``; their light curves are used for the
+    #: non-detection veto either way.
+    repeat_include_loose: bool = True
+    #: A period alias is 'vetoed_nondetection' when, on a night of the object, a transit of the
+    #: family's depth and T14 is disfavoured by more than this delta chi2 at every allowed timing.
+    repeat_veto_dchi2: float = 9.0
+    #: Half-width of a predicted transit window, in 1-sigma timing errors (plus T14 / 2), and the
+    #: tolerance of the members' centre times around a common ephemeris.
+    repeat_n_sigma_window: float = 3.0
+    #: Floor (days) on an event's centre-time error in the ephemeris.
+    repeat_tc_err_floor_days: float = 0.002
+    #: Most period aliases kept per family.
+    repeat_max_aliases: int = 500
+    #: An object with more eligible events than this is skipped (the clique search is exponential).
+    repeat_max_family_events: int = 12
 
     def __post_init__(self) -> None:
         if not isinstance(self.telescope_zp, dict) or not all(
@@ -496,6 +645,86 @@ class DbSettings:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             msg = f"db.coincidence_min_similar must be an integer >= 1, got {value!r}"
             raise ConfigError(msg)
+        for name in ("auto_nodip_depth", "auto_nobaseline_min_depth"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool) or not isinstance(value, int | float)
+                or not (math.isfinite(value) and value > 0)
+            ):
+                msg = f"db.{name} must be a positive number, got {value!r}"
+                raise ConfigError(msg)
+        value = self.auto_nobaseline_min_epochs
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            msg = f"db.auto_nobaseline_min_epochs must be an integer >= 1, got {value!r}"
+            raise ConfigError(msg)
+        for name in ("auto_var_phase_cov_min", "auto_var_phase_ratio_min", "auto_var_repeat_p_max"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool) or not isinstance(value, int | float)
+                or not (math.isfinite(value) and value > 0)
+            ):
+                msg = f"db.{name} must be a positive number, got {value!r}"
+                raise ConfigError(msg)
+        for name in ("auto_var_phase_cov_min", "auto_var_repeat_p_max"):
+            if getattr(self, name) > 1:
+                msg = f"db.{name} must be in (0, 1], got {getattr(self, name)!r}"
+                raise ConfigError(msg)
+        for name in ("auto_psf_enabled", "auto_gap_enabled"):
+            if not isinstance(getattr(self, name), bool):
+                msg = f"db.{name} must be true or false, got {getattr(self, name)!r}"
+                raise ConfigError(msg)
+        for name in ("auto_psf_corr_min", "auto_psf_retained_max"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool) or not isinstance(value, int | float)
+                or not (math.isfinite(value) and 0 < value <= 1)
+            ):
+                msg = f"db.{name} must be a number in (0, 1], got {value!r}"
+                raise ConfigError(msg)
+        for name, lowest in (("auto_psf_min_epochs", 4), ("auto_gap_min_side_epochs", 1)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < lowest:
+                msg = f"db.{name} must be an integer >= {lowest}, got {value!r}"
+                raise ConfigError(msg)
+        value = self.auto_gap_cadences
+        if (
+            isinstance(value, bool) or not isinstance(value, int | float)
+            or not (math.isfinite(value) and value >= 1)
+        ):
+            msg = f"db.auto_gap_cadences must be a number >= 1, got {value!r}"
+            raise ConfigError(msg)
+        value = self.auto_gap_min_minutes
+        if (
+            isinstance(value, bool) or not isinstance(value, int | float)
+            or not (math.isfinite(value) and value >= 0)
+        ):
+            msg = f"db.auto_gap_min_minutes must be a number >= 0, got {value!r}"
+            raise ConfigError(msg)
+        for name in (
+            "repeat_p_min", "repeat_rho_max_cgs", "repeat_veto_dchi2",
+            "repeat_n_sigma_window", "repeat_tc_err_floor_days",
+        ):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool) or not isinstance(value, int | float)
+                or not (math.isfinite(value) and value > 0)
+            ):
+                msg = f"db.{name} must be a positive number, got {value!r}"
+                raise ConfigError(msg)
+        if self.repeat_p_min > 1:
+            msg = f"db.repeat_p_min must be in (0, 1], got {self.repeat_p_min!r}"
+            raise ConfigError(msg)
+        if isinstance(self.repeat_t14_sys_frac, bool) or not (
+            isinstance(self.repeat_t14_sys_frac, int | float)
+            and math.isfinite(self.repeat_t14_sys_frac) and self.repeat_t14_sys_frac >= 0
+        ):
+            msg = f"db.repeat_t14_sys_frac must be >= 0, got {self.repeat_t14_sys_frac!r}"
+            raise ConfigError(msg)
+        for name in ("repeat_max_aliases", "repeat_max_family_events"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 2:
+                msg = f"db.{name} must be an integer >= 2, got {value!r}"
+                raise ConfigError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -594,6 +823,17 @@ class SearchSettings:
     #: remove a real percent-level transit dip.
     lc_clip_sigma: float = 6.0
     lc_clip_window: int = 15
+    #: Edge clip (:func:`relphot.numeric.edge_outlier_mask`), combined (AND) with the rolling-median
+    #: clip above because that one cannot see the first and last epoch of a series: an isolated
+    #: run of at most this many epochs at either end of a night that deviates by more than
+    #: ``lc_clip_sigma`` robust point-to-point sigmas from the median of the next
+    #: ``edge_clip_ref_epochs`` epochs (and ends sharply) is excluded from the search, from the
+    #: cross-aperture depth, from the variability metrics and from the analyze trapezoid fit.
+    #: A run of more epochs is never clipped (a real partial transit at the night edge).
+    #: 0 turns the edge clip off.
+    edge_clip_max_epochs: int = 2
+    #: Number of epochs after the edge run whose median is the reference level of the edge clip.
+    edge_clip_ref_epochs: int = 6
     duration_min_hours: float = 0.4
     duration_max_hours: float = 2.5
     n_durations: int = 15
@@ -603,9 +843,11 @@ class SearchSettings:
     min_box_coverage: float = 0.5
     #: Degree of the polynomial-in-time nuisance term (in addition to the CBVs).
     poly_degree: int = 2
-    #: Transit-candidate SNR cut. On ROBO43 20250911 (516 stars, 3.1 h) the
-    #: best-event SNR of stars without a real signal peaked at 4.9 (p99 4.7).
-    snr_threshold: float = 6.0
+    #: Transit-candidate SNR cut, used for T80S (5.5 since 2026-10-19; 5.0 gave ~5x more
+    #: events with little gain). ROBO43 runs with ``--snr-threshold 5.0`` (scripts/psf): on
+    #: ROBO43 20250911 (516 stars, 3.1 h) the best-event SNR of stars without a real signal
+    #: peaked at 4.9 (p99 4.7).
+    snr_threshold: float = 5.5
     #: SNR floor for a star's own best event to count toward another star's
     #: coincidence count.
     coincidence_snr_threshold: float = 5.0
@@ -635,6 +877,37 @@ class SearchSettings:
     #: close to either data edge is statistically indistinguishable from
     #: the box itself and would otherwise report a spurious perfect match.
     step_min_side_points: int = 10
+    #: R90 false-positive screen of the transit candidates (relphot.transit_r90): sets the
+    #: informational ``R90_*`` flags (never a reject, never the tier) and stores the raw
+    #: features. ~25 ms per candidate; ``False`` skips the computation altogether.
+    #: Defaults are the "R90" cut set of the detection-improvement study (1622 reviewed
+    #: events, 12 nights): 67 % of the events a person rejected flagged at 91 % recall
+    #: of injected transits.
+    r90_enabled: bool = True
+    #: R90_SINGLE_POINT: the largest epoch / the three largest epochs may carry at most
+    #: this share of the event's chi2 improvement.
+    r90_top1_share_max: float = 0.4
+    r90_top3_share_max: float = 0.6
+    #: R90_SYSTEMATICS: refit with per-star FWHM, background and centroid x/y added to the
+    #: nuisance model must keep at least this fraction of the chi2 improvement / depth.
+    r90_reg_dchi2_ratio_min: float = 0.3
+    r90_reg_depth_ratio_min: float = 0.7
+    #: R90_CLIP: scaled chi2 improvement after a 3-sigma residual clip and refit.
+    r90_clip3_dchi2_min: float = 16.0
+    #: R90_FLAT: trapezoid vs nuisance-only, dchi2 / max(1, chi2_red) - 4 ln N.
+    r90_dbic_flat_min: float = 6.0
+    #: NEIGHBOUR_SHARED_EVENT (relphot.transit_neighbour): informational flag on a transit
+    #: candidate when another star within the radius also dims in the candidate's own
+    #: (tc, duration) window -- one star's eclipse leaking into its neighbour's aperture.
+    #: Never a reject, never the tier; only candidates are screened (a few ms per neighbour).
+    neighbour_event_enabled: bool = True
+    #: 12 arcsec = the largest aperture radius of the standard sets (8 arcsec) plus ~2 FWHM
+    #: of a 2 arcsec seeing disc: a source further away than that cannot put measurable
+    #: light into the neighbour's aperture. The motivating pair (WASP-145 A and its Gaia
+    #: neighbour) is 5.2 arcsec apart.
+    neighbour_event_radius_arcsec: float = 12.0
+    #: The best neighbour's depth/error at the candidate's window must reach this many sigma.
+    neighbour_event_dip_sigma: float = 3.0
     #: Per-frame error-inflation factor bounds (relphot.cotrend.compute_frame_error_scale).
     #: Below 1 is allowed (a quieter-than-typical frame is not penalised);
     #: the ceiling keeps one catastrophic frame from zeroing out a trial
@@ -654,6 +927,26 @@ class SearchSettings:
     #: sigma from the median needed to call the variability "eclipse-like".
     eclipse_depth_sigma: float = 3.0
     eclipse_min_fraction: float = 0.01
+    #: Seeing guard (relphot.variables.compute_star_variability): a variability candidate whose
+    #: light curve correlates with the local PSF width of its core tile (per tile and per frame,
+    #: from the frame's PSFEx model: relphot.variables.tile_seeing; the per-frame PSF FWHM of
+    #: psf_faint_zp.csv where a model is missing) at |Pearson r| >= ``seeing_corr_threshold`` is
+    #: fitted as constant + linear time + seeing; when the seeing coefficient is below
+    #: ``seeing_min_sigma`` standard errors (scaled by the reduced chi-squared of the fit) the
+    #: star is released and keeps its verdict -- a seeing that drifts monotonically makes every
+    #: ramp-like variable correlate with it (T80S 20250527) -- otherwise it is refit with the
+    #: best-fit seeing term of a constant + seeing fit (no time term) removed, and dropped when
+    #: the residual no longer passes the candidate gates.
+    #: On forced PSF photometry a point-PSF fit to a blended or
+    #: extended source recovers more flux when the PSF is broader (T80S 20251220: 844 candidates
+    #: against 23-318 on normal nights, median profile vs PSF FWHM r = +0.85); the PSF width
+    #: differs across the detector (up to ~1 px between corner and centre), hence per tile.
+    #: ``False`` turns the guard off; it is also off for a night with no usable seeing.
+    seeing_guard: bool = True
+    seeing_corr_threshold: float = 0.5
+    #: Standard errors the seeing coefficient must reach for the seeing guard to retest a
+    #: correlated candidate (see above); below it the candidate is released.
+    seeing_min_sigma: float = 2.0
 
     # --- catalogue cross-match (relphot.catalogs) ---
     catalogs_enabled: bool = True
@@ -662,11 +955,20 @@ class SearchSettings:
     known_variable_match_radius_arcsec: float = 2.0
     known_planet_match_radius_arcsec: float = 5.0
     gaia_catalog: str = "I/355/gaiadr3"
+    #: Reference epoch (Julian year) of the ``gaia_catalog`` positions (Gaia DR3: J2016.0). The
+    #: Gaia proper motions are applied from it to the night's mean observation epoch before the
+    #: Gaia match (relphot.catalogs.compute_neighbour_dilution).
+    gaia_ref_epoch_jyear: float = 2016.0
     cache_dir: str = "~/.cache/relphot/search"
     #: Catalogue variability-type substrings (case-insensitive, matched
     #: against each ``|``-separated token of the catalogue's own type
     #: string) that list a star as a variable. Its transit events stay
-    #: candidates and only carry the informational ON_VARIABLE flag.
+    #: candidates and only carry the informational ON_VARIABLE flag;
+    #: ``relphot search`` never drops them. The one exception is applied
+    #: later, at the ``relphot db analyze`` stage: on the nights of
+    #: ``db.auto_known_var_telescopes`` (T80S) the KNOWN_VARIABLE rule
+    #: auto-rejects the events of such a star (not a planet host's, not a
+    #: long-period variable's).
     #: A generic/weak automated classification (e.g. Gaia's own
     #: "SOLAR_LIKE" or "ROT") is deliberately absent -- low-amplitude
     #: rotational modulation does not preclude a real transiting planet,
@@ -735,6 +1037,62 @@ class TailSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class FlagRelaxSettings:
+    """Advisory relaxation of PSF FLAGS bits on unguided nights.
+
+    The strict rule is ``FLAGS == 0`` for a reference or comparison star (and the tail screen's
+    neighbours) in every frame, and ``FLAGS & lightcurve.bad_flag_mask == 0`` for a light-curve
+    epoch. On a night that drifts hundreds of pixels (an unguided mount) every star sits within
+    one PSF FWHM of a masked hot pixel in a third to two thirds of the frames, so PSF FLAGS bit 16
+    (the masked pixels are excluded from the fit, the flux stays valid) would leave no reference
+    star. For a night of one of ``telescopes`` whose measured frame drift
+    (:func:`relphot.flagrelax.drift_span_px`: the larger of the dx and dy ranges of
+    :func:`relphot.border.measure_frame_offsets`, in px) is at least ``unguided_drift_px``, the
+    bits in ``relax_bits`` no longer disqualify a star and no longer mask an epoch of a light
+    curve; the epochs that carry them are stored as advisory (``flag_advisory`` of the
+    light-curve table, the database and the web). Every other night keeps the strict rules.
+
+    ``telescopes`` are upper-case TELESCOP values of the master frame. ``enabled`` False,
+    ``relax_bits`` 0 or no telescope switch the relaxation off. ``active_bits`` and
+    ``measured_drift_px`` are results, not options: the commands that select stars or build light
+    curves call :func:`relphot.flagrelax.resolve_flag_relaxation` right after loading the night,
+    so the settings stored in ``ref.npz`` / ``lc.npz`` record what was applied; a value a config
+    file holds for them is overwritten.
+
+    ``unguided_drift_px`` 300: the T80S nights (guided) drift 7-39 px, ROBO43 20250911 drifts 200 px
+    (and has no bit-16 epoch at all), ROBO43 20250909 drifts 380 px (58 % of its epochs carry
+    bit 16).
+    """
+
+    enabled: bool = True
+    telescopes: tuple[str, ...] = ("ROBO43",)
+    unguided_drift_px: float = 300.0
+    relax_bits: int = 16
+    active_bits: int = 0
+    measured_drift_px: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name in ("relax_bits", "active_bits"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 256:
+                msg = f"flag_relax.{name} must be an integer in [0, 255], got {value!r}"
+                raise ConfigError(msg)
+        for name in ("unguided_drift_px", "measured_drift_px"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                msg = f"flag_relax.{name} must be a finite number >= 0, got {value!r}"
+                raise ConfigError(msg)
+        if isinstance(self.telescopes, str) or not all(isinstance(t, str) for t in self.telescopes):
+            msg = f"flag_relax.telescopes must be a list of strings, got {self.telescopes!r}"
+            raise ConfigError(msg)
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     """Top-level relphot settings."""
 
@@ -751,6 +1109,7 @@ class Settings:
     db: DbSettings = field(default_factory=DbSettings)
     border: BorderSettings = field(default_factory=BorderSettings)
     tails: TailSettings = field(default_factory=TailSettings)
+    flag_relax: FlagRelaxSettings = field(default_factory=FlagRelaxSettings)
 
 
 def _build(cls: type, data: dict[str, Any], origin: str, path: str) -> Any:

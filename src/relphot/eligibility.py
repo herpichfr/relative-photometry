@@ -36,7 +36,7 @@ class EligibilityInfo:
 def star_eligibility(night: MatchedNight, settings: Settings) -> EligibilityInfo:
     """Border and tail eligibility of every star of ``night`` and their conjunction."""
     border = border_eligibility(night, settings.border)
-    tails = tail_eligibility(night, settings.tails)
+    tails = tail_eligibility(night, settings.tails, relax_bits=settings.flag_relax.active_bits)
     return EligibilityInfo(
         eligible=border.eligible & tails.eligible, border=border, tails=tails
     )

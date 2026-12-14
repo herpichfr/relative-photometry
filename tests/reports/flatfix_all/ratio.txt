@@ -1,0 +1,5 @@
+ratio outside [0.9,1.1]: 41799 px; of them DQ!=0: 35215; DQ&191!=0: 35211
+ratio outside [0.8,1.25]: 11469 px; of them DQ!=0: 11412; DQ&191!=0: 11412
+ratio outside [0.5,2.0]: 132 px; of them DQ!=0: 132; DQ&191!=0: 132
+unflagged extreme px sample: [] old [] new []
+percentiles of r [0.9566 0.9944 0.9986 0.9998 1.0019 1.0244 1.3447]

@@ -19,16 +19,31 @@ For each object needing analysis, :func:`analyze` deletes its existing
   allows a non-empty period range;
 - for every per-night ``'transit'`` detection, a trapezoid fit
   (``relphot.transit_shape``: tc, depth, T14, ingress fraction, one constant
-  baseline, on tied flux when a multi-night tie covers the night), and, for
+  baseline, on tied flux when a multi-night tie covers the night; an isolated outlier at the
+  first or last one or two epochs of the night is excluded first, see
+  :func:`relphot.numeric.edge_outlier_mask`), and, for
   every pair of converged fits of one object, a "matching transits"
   probability from depth and shape (``relphot.transit_match``). Events are
   never merged and no status is changed;
-- once every chunk is committed, the cross-candidate check of
+- once every chunk is committed, the automatic verdicts of
   :mod:`relphot.db.coincidence` on every night that has a transit shape of a target object:
   the whole night is re-judged from the stored shapes (not only the target objects'), events
-  with too many look-alikes on the night get ``detection.auto_status = 'REJECTED'`` (the
-  person's ``status`` is never touched) and the objects whose automatic verdict changed are
-  refreshed;
+  with too many look-alikes on the night (coincidence), whose fit excluded the only data beyond
+  their search box on one side (EDGE_OUTLIER), with no depth (NO_DIP) or no measured baseline
+  (NO_BASELINE) or whose star's period explains the dip (VARIABILITY: the catalogue period, else
+  the period of a star a person confirmed as a variable; no period of a planet host is ever
+  used) or whose light curve follows the per-frame PSF width (PSF_SYSTEMATIC, needs the night's
+  ``psf/psf_faint_zp.csv``) or whose dip is not observed on one side of a gap in the night's data
+  (DATA_GAP; both in :mod:`relphot.db.lc_rules`) or, on the nights of a telescope of
+  ``db.auto_known_var_telescopes`` (T80S), whose star a catalogue lists as a variable of a
+  disqualifying type (KNOWN_VARIABLE; never a planet host or a long-period variable) get
+  ``detection.auto_status = 'REJECTED'`` and
+  a reason naming every rule that fired (the person's ``status`` is never touched) and the
+  objects whose automatic verdict changed are refreshed;
+- once the coincidence check is done, the repeated-event families of
+  :mod:`relphot.db.families` for the same objects: every pair of an object's eligible transit
+  events (not rejected by the person, not auto-rejected) is scored, mutually linked events form
+  candidate families with their allowed periods. Nothing is merged and no status is changed;
 - for a variable (``is_var``) or an object with a literature variable period,
   a combined Lomb-Scargle period refined by a 2-harmonic Fourier fit with one
   offset per night (``relphot.period_estimate``, one row per set of nights,
@@ -46,11 +61,26 @@ For each object needing analysis, :func:`analyze` deletes its existing
   The same code makes the user-guided ``'LS-guided'`` estimates of
   :mod:`relphot.db.reprocess`.
 
+Without ``--all`` an object is analysed when it has no periodogram yet, when new data arrived
+(``object.data_updated_at``) or when a person's VAR verdict of it was set, changed or cleared
+(``object.var_reviewed_at``, stamped by the web) since its oldest periodogram. Analysing it writes
+new periodograms, so the retry after a verdict happens once: a later run leaves the object alone
+until the verdict changes again or new data arrive. A confirmed variable gets its period estimate
+this way (``is_var`` is derived first), and the VARIABILITY check of its nights runs after the
+chunks.
+
 A night the multi-night run that ties an object ties only loosely (``mn_run.loose_night_ids``;
 see :func:`relphot.multinight.tie_loose_nights`) takes part in the variability work (per-night
 and combined LS, period estimates) but not in the transit work: it is left out of the BLS input
 and of the matching-transit pairs, and a night of the object missing from that run's tie rows
 is tolerated when it is loose (the tied series then simply omits it).
+
+A night a person VAR-rejected for the object (``user_night_review.var_verdict = 'REJECTED'``: the
+photometry of that night is not reliable for variability) stays in the object's per-night
+periodograms and in the transit work, but is left out of everything that fits the object's
+variability: the combined LS (tied or night-normalised), the period estimates (``night_ids`` lists
+the nights used), and the long-period tied series (:meth:`_ObjTask.var_nights`). It never changes
+the object's ``is_var`` or the other nights.
 
 Every periodogram's frequency grid is uniform (``f_k = fmin + k*df``,
 cycles/day); a grid that would exceed ``max_periodogram_points`` has its
@@ -69,7 +99,7 @@ import math
 import os
 import time
 import warnings
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date
@@ -78,9 +108,11 @@ import numpy as np
 import psycopg
 from psycopg.types.json import Jsonb
 
-from relphot.config import DbSettings, Settings
-from relphot.db.coincidence import update_coincidence
+from relphot.config import DbSettings, SearchSettings, Settings
+from relphot.db.coincidence import update_auto_verdicts
 from relphot.db.refresh import refresh_objects
+from relphot.db.vetted import vetted_det_ids
+from relphot.numeric import edge_outlier_mask
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +120,13 @@ __all__ = ["AnalyzeReport", "analyze"]
 
 _DEFAULT_CHUNK_SIZE = 200
 _MIN_NIGHT_POINTS = 10
+#: A tie magnitude is an instrumental magnitude (about -20 to 0); one beyond this is the
+#: output of a degenerate tie (the multi-night tie once wrote ~1e20), not a measurement,
+#: and the night counts as untied for that object.
+_TIE_MAG_ABS_MAX = 100.0
+#: No night-to-night magnitude offset of one object is this large; a larger (or
+#: non-finite) offset is not applied (``10 ** (-0.4 * offset)`` would overflow).
+_TIE_OFFSET_MAX_MAG = 20.0
 _MAG_PER_LN10 = 2.5 / math.log(10.0)
 
 
@@ -108,6 +147,19 @@ class AnalyzeReport:
     n_coincidence_rejected: int = 0
     #: nights the cross-candidate check re-judged
     n_coincidence_nights: int = 0
+    #: events auto-rejected by any rule of the verdict pass, and those each rule fired on (an
+    #: event can be counted under several rules)
+    n_auto_rejected: int = 0
+    n_edge_outlier: int = 0
+    n_no_dip: int = 0
+    n_no_baseline: int = 0
+    n_variability: int = 0
+    n_psf_systematic: int = 0
+    n_data_gap: int = 0
+    n_known_variable: int = 0
+    #: pairs of eligible transit events scored, and families of repeated events found
+    n_repeat_links: int = 0
+    n_repeat_families: int = 0
 
 
 @dataclass(slots=True)
@@ -146,6 +198,15 @@ class _ObjTask:
     transits: list[_TransitDet] = field(default_factory=list)
     #: this object's nights the best tie run ties loosely (no BLS, no transit matching)
     loose_night_ids: frozenset[int] = frozenset()
+    #: this object's nights a person VAR-rejected: kept in ``nights`` (transits, per-night LS) but
+    #: left out of the variability fits (:meth:`var_nights`)
+    var_rejected_night_ids: frozenset[int] = frozenset()
+    #: search settings (the edge clip of the transit shape fit)
+    search: SearchSettings = field(default_factory=SearchSettings)
+
+    def var_nights(self) -> list[_NightData]:
+        """The nights that enter the variability fits: every night but the VAR-rejected ones."""
+        return [nd for nd in self.nights if nd.night_id not in self.var_rejected_night_ids]
 
 
 @dataclass(slots=True)
@@ -162,7 +223,8 @@ def _select_target_obj_ids(
     conn: psycopg.Connection, *, all_candidates: bool, obj_ids: Sequence[int] | None
 ) -> list[int]:
     """Object ids to analyse: ``obj_ids`` verbatim, else every candidate (``all_candidates``),
-    else only dirty candidates (no periodogram row, or touched since the oldest one)."""
+    else only dirty candidates: no periodogram row, or new data (``data_updated_at``) or a
+    person's VAR verdict (``var_reviewed_at``) since the oldest one."""
     if obj_ids is not None:
         return list(obj_ids)
 
@@ -179,6 +241,10 @@ def _select_target_obj_ids(
               AND (
                   NOT EXISTS (SELECT 1 FROM relphot.periodogram p WHERE p.obj_id = o.obj_id)
                   OR o.data_updated_at > (
+                      SELECT MIN(p.computed_at) FROM relphot.periodogram p
+                      WHERE p.obj_id = o.obj_id
+                  )
+                  OR o.var_reviewed_at > (
                       SELECT MIN(p.computed_at) FROM relphot.periodogram p
                       WHERE p.obj_id = o.obj_id
                   )
@@ -199,9 +265,15 @@ def _best_run_id(runs: dict[int, tuple[set[int], object]], obj_night_ids: set[in
 
 
 def _fetch_chunk_data(
-    conn: psycopg.Connection, obj_ids: list[int], settings: DbSettings
+    conn: psycopg.Connection, obj_ids: list[int], settings: DbSettings,
+    search: SearchSettings | None = None,
+    exclude_det_ids: Collection[int] = (),
 ) -> dict[int, _ObjTask]:
-    """Bulk-fetch every input :func:`_compute_object` needs for ``obj_ids`` in five queries."""
+    """Bulk-fetch every input :func:`_compute_object` needs for ``obj_ids`` in six queries.
+
+    The transit detections in ``exclude_det_ids`` (vetted events a ``keep_vetted`` analysis must
+    not refit) are left out of the tasks' ``transits``.
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -266,6 +338,15 @@ def _fetch_chunk_data(
         )
         tie_rows = cur.fetchall()
 
+        cur.execute(
+            """
+            SELECT obj_id, night_id FROM relphot.user_night_review
+            WHERE obj_id = ANY(%(obj_ids)s) AND var_verdict = 'REJECTED'
+            """,
+            {"obj_ids": obj_ids},
+        )
+        rejected_rows = cur.fetchall()
+
     nights_by_obj: dict[int, list[_NightData]] = {}
     for obj_id, night_id, night_date, bjd, flux, flux_err, telescope in lc_rows:
         nights_by_obj.setdefault(obj_id, []).append(
@@ -280,7 +361,10 @@ def _fetch_chunk_data(
         )
 
     transits_by_obj: dict[int, list[_TransitDet]] = {}
+    excluded = set(exclude_det_ids)
     for obj_id, det_id, night_id, tc, depth, duration_h, det_flags in transit_rows:
+        if det_id in excluded:
+            continue
         transits_by_obj.setdefault(obj_id, []).append(
             _TransitDet(
                 det_id=det_id, night_id=night_id, tc=float(tc),
@@ -296,16 +380,23 @@ def _fetch_chunk_data(
     loose_by_run: dict[int, frozenset[int]] = {}
     for obj_id, night_id, mn_run_id, loaded_at, mag, mag_err, loose_ids in tie_rows:
         loose_by_run[mn_run_id] = frozenset(loose_ids or ())
+        if mag is not None and not (math.isfinite(mag) and abs(mag) <= _TIE_MAG_ABS_MAX):
+            continue
         runs = runs_by_obj.setdefault(obj_id, {})
         nights_set, _ = runs.get(mn_run_id, (set(), loaded_at))
         nights_set.add(night_id)
         runs[mn_run_id] = (nights_set, loaded_at)
         tie_by_obj.setdefault(obj_id, {}).setdefault(mn_run_id, {})[night_id] = (mag, mag_err)
 
+    var_rejected_by_obj: dict[int, set[int]] = {}
+    for obj_id, night_id in rejected_rows:
+        var_rejected_by_obj.setdefault(obj_id, set()).add(night_id)
+
     tasks: dict[int, _ObjTask] = {}
     for obj_id, is_exop, is_var, has_transit_like, lit_period, lit_err, lit_cat in meta_rows:
         nights = sorted(nights_by_obj.get(obj_id, []), key=lambda nd: nd.night_date)
         obj_night_ids = {nd.night_id for nd in nights}
+        var_rejected = frozenset(var_rejected_by_obj.get(obj_id, set()) & obj_night_ids)
 
         tie_map: dict[int, tuple[float, float]] | None = None
         night_ties: dict[int, tuple[float, float]] = {}
@@ -319,8 +410,9 @@ def _fetch_chunk_data(
                 nid: entry for nid, entry in tie_by_obj[obj_id][best_run_id].items()
                 if entry[0] is not None
             }
-            # a loose night need not be tied for the run to count as tying the object
-            if (obj_night_ids - loose_ids) <= covered:
+            # a loose night need not be tied for the run to count as tying the object; nor need
+            # a VAR-rejected night (it is left out of the variability fits)
+            if (obj_night_ids - loose_ids - var_rejected) <= covered:
                 tie_map = tie_by_obj[obj_id][best_run_id]
 
         tasks[obj_id] = _ObjTask(
@@ -337,6 +429,8 @@ def _fetch_chunk_data(
             night_ties=night_ties,
             transits=transits_by_obj.get(obj_id, []),
             loose_night_ids=loose_ids,
+            var_rejected_night_ids=var_rejected,
+            search=search if search is not None else SearchSettings(),
         )
     return tasks
 
@@ -445,7 +539,8 @@ def _concat_night_normalised_flux(
 def _tied_series(
     task: _ObjTask, tie: dict[int, tuple[float, float]]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, float, np.ndarray] | None:
-    """Tie-calibrated magnitudes of every night ``tie`` (night_id -> (mag, mag_err)) covers.
+    """Tie-calibrated magnitudes of every night ``tie`` (night_id -> (mag, mag_err)) covers, except a
+    night a person VAR-rejected (:meth:`_ObjTask.var_nights`).
 
     Each night's flux is normalised to its own median and placed on the night's tied
     magnitude, so the night-to-night differences the tie measured are kept; the error of an
@@ -457,7 +552,7 @@ def _tied_series(
     ys: list[np.ndarray] = []
     dys: list[np.ndarray] = []
     ns: list[np.ndarray] = []
-    for nd in task.nights:
+    for nd in task.var_nights():
         tie_entry = tie.get(nd.night_id)
         if tie_entry is None or tie_entry[0] is None:
             continue
@@ -507,7 +602,7 @@ def _combined_series(
         if tied is not None:
             return tied
 
-    fallback = _concat_night_normalised_flux(task)
+    fallback = _concat_night_normalised_flux(task, task.var_rejected_night_ids)
     if fallback is None:
         return None
     t_all, y_all, dy_all, span, n_all = fallback
@@ -524,7 +619,7 @@ def _estimate_series(
     period longer than a night lives in. Otherwise the per-night-normalised flux of every
     night (:func:`_combined_series`), which cannot carry such a period.
     """
-    covered = [nd for nd in task.nights if nd.night_id in task.night_ties]
+    covered = [nd for nd in task.var_nights() if nd.night_id in task.night_ties]
     if len(covered) >= 2:
         tied = _tied_series(task, task.night_ties)
         if tied is not None:
@@ -735,7 +830,7 @@ def _incompleteness(
 
 def _fit_transit_shape(
     nd: _NightData, det: _TransitDet, tie_entry: tuple[float, float] | None,
-    tie_ref: float | None,
+    tie_ref: float | None, search: SearchSettings | None = None,
 ) -> dict:
     """Trapezoid + constant-baseline fit to one night's light curve around ``det``.
 
@@ -747,7 +842,14 @@ def _fit_transit_shape(
     values and are bounded to depth > 0, ``t14`` in [0.3, 3] x the detection
     duration, ingress fraction in [0, 0.5], ``tc`` within half a duration of the
     detection. Errors come from ``(J^T J)^-1`` scaled by ``max(1, chi2_red)``.
-    No trend is fitted: the baseline is one constant.
+    No trend is fitted: the baseline is one constant. First, an isolated outlier run of at most
+    ``search.edge_clip_max_epochs`` epochs at the start or end of the night
+    (:func:`relphot.numeric.edge_outlier_mask`; ``search`` defaults to
+    :class:`~relphot.config.SearchSettings`) is excluded, since the free baseline would
+    otherwise be bent by it or extrapolated from the one or two epochs left outside the
+    transit. ``edge_clip_bjd`` lists those epochs, ``edge_adjacent`` says they were the only
+    epochs beyond the detection's own box on that side and ``n_outside`` counts the night's
+    epochs outside the fitted trapezoid (the baseline's support).
 
     Duration is reported for every event, but for an incomplete one (see
     :func:`_incompleteness`) ``t14_h`` is the observed in-transit span, a lower limit
@@ -765,6 +867,7 @@ def _fit_transit_shape(
         "ingress_frac": None, "ingress_err": None, "chi2_red": None, "n_points": 0,
         "input": "night", "converged": False, "t14_lower_limit": False,
         "incomplete_reason": None,
+        "edge_clip_bjd": None, "edge_adjacent": None, "n_outside": None,
     }
 
     def apply_incompleteness(t_night: np.ndarray, tc: float, t14: float) -> bool:
@@ -782,11 +885,31 @@ def _fit_transit_shape(
         apply_incompleteness(np.empty(0), det.tc, d0)
         return out
     t, y, e = got
+    srch = search if search is not None else SearchSettings()
+    keep_edge = edge_outlier_mask(
+        t, y, e, srch.lc_clip_sigma, srch.edge_clip_max_epochs, srch.edge_clip_ref_epochs
+    )
+    if not keep_edge.all():
+        clipped = ~keep_edge
+        out["edge_clip_bjd"] = [float(b) for b in t[clipped]]
+        # the excluded epochs of an end are "adjacent" when they are the only epochs beyond the
+        # detection's own box on that side (the box ends right next to the artefact)
+        box_lo, box_hi = det.tc - 0.5 * d0, det.tc + 0.5 * d0
+        t_mid = float(np.median(t))
+        adjacent = False
+        if (clipped & (t < t_mid)).any():
+            adjacent |= bool(np.array_equal(t < box_lo, clipped & (t < t_mid)))
+        if (clipped & (t >= t_mid)).any():
+            adjacent |= bool(np.array_equal(t > box_hi, clipped & (t >= t_mid)))
+        out["edge_adjacent"] = adjacent
+        t, y, e = t[keep_edge], y[keep_edge], e[keep_edge]
     t_night = t
     if tie_entry is not None and tie_ref is not None:
-        scale = 10.0 ** (-0.4 * (tie_entry[0] - tie_ref))
-        y, e = y * scale, e * scale
-        out["input"] = "tied"
+        offset = tie_entry[0] - tie_ref
+        if math.isfinite(offset) and abs(offset) <= _TIE_OFFSET_MAX_MAG:
+            scale = 10.0 ** (-0.4 * offset)
+            y, e = y * scale, e * scale
+            out["input"] = "tied"
     # time relative to the detection's tc, so finite-difference steps are not scaled by a BJD
     t_rel = t - det.tc
     sel = np.abs(t_rel) <= max(1.5 * d0, d0 + 1.0 / 24.0)
@@ -832,6 +955,7 @@ def _fit_transit_shape(
     out.update(
         tc=tc_fit, depth=_real_safe(x[1]), t14_h=float(x[2] * 24.0),
         ingress_frac=_real_safe(x[3]), chi2_red=_real_safe(chi2_red),
+        n_outside=int(np.count_nonzero(np.abs(t_night - tc_fit) > 0.5 * float(x[2]))),
     )
     edges_seen = apply_incompleteness(t_night, tc_fit, float(x[2]))
     if err is not None and bool(res.success) and np.all(np.isfinite(err[:3])):
@@ -955,7 +1079,9 @@ def _transit_shapes(task: _ObjTask) -> list[dict]:
         nd = night_by_id.get(det.night_id)
         if nd is None:
             continue
-        shapes.append(_fit_transit_shape(nd, det, task.night_ties.get(det.night_id), tie_ref))
+        shapes.append(
+            _fit_transit_shape(nd, det, task.night_ties.get(det.night_id), tie_ref, task.search)
+        )
     return shapes
 
 
@@ -963,8 +1089,9 @@ _SHAPE_INSERT_SQL = """
     INSERT INTO relphot.transit_shape
         (det_id, obj_id, tc, tc_err, depth, depth_err, t14_h, t14_err,
          t14_lower_limit, incomplete_reason, ingress_frac, ingress_err,
-         chi2_red, n_points, input, converged, computed_at)
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+         chi2_red, n_points, input, converged, edge_clip_bjd, edge_adjacent, n_outside,
+         computed_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
 """
 
 _MATCH_INSERT_SQL = """
@@ -1016,7 +1143,7 @@ def _shape_values(obj_id: int, sh: dict) -> tuple:
         sh["det_id"], obj_id, sh["tc"], sh["tc_err"], sh["depth"], sh["depth_err"],
         sh["t14_h"], sh["t14_err"], sh["t14_lower_limit"], sh["incomplete_reason"],
         sh["ingress_frac"], sh["ingress_err"], sh["chi2_red"], sh["n_points"], sh["input"],
-        sh["converged"],
+        sh["converged"], sh["edge_clip_bjd"], sh["edge_adjacent"], sh["n_outside"],
     )
 
 
@@ -1319,7 +1446,8 @@ def _period_estimate(task: _ObjTask, guess: float | None = None) -> dict | None:
     """Combined-LS period of a variable, refined, and verified against its literature period.
 
     Runs for a variable (``is_var``) or an object with a literature variable
-    period, on every night the object has (one night is stored too). The period is
+    period, on every night the object has but those a person VAR-rejected (one night is stored
+    too; the row's ``night_ids`` are the nights used). The period is
     the global LS peak; with a literature period it is instead the highest peak among
     the windows ``lit_period * h * (1 +/- lit_period_window_frac)`` for h in (0.5, 1, 2).
     ``delta = period / h - lit_period``. An object with a literature period gets a row
@@ -1384,7 +1512,7 @@ def _period_estimate(task: _ObjTask, guess: float | None = None) -> dict | None:
     if series is None or grid is None or not np.any(np.isfinite(grid[2])):
         if lit is None and not guided:
             return None
-        usable = [nd for nd in task.nights if _good_night_flux(nd) is not None]
+        usable = [nd for nd in task.var_nights() if _good_night_flux(nd) is not None]
         if not usable:
             return None
         times = np.concatenate([nd.bjd[np.isfinite(nd.bjd)] for nd in usable])
@@ -1510,7 +1638,7 @@ def _compute_object(task: _ObjTask) -> _ObjResult:
             rows.append(row)
 
     if len(task.nights) >= 2:
-        combined = _combined_series(task)
+        combined = _combined_series(task) if len(task.var_nights()) >= 2 else None
         if combined is not None:
             t_c, y_c, dy_c, input_label, span_c, _night_c = combined
             row = _run_ls(t_c, y_c, dy_c, span_c, s, scope="combined", input_label=input_label)
@@ -1567,6 +1695,7 @@ def analyze(
     settings: Settings | None = None,
     workers: int | None = None,
     chunk_size: int = _DEFAULT_CHUNK_SIZE,
+    keep_vetted: bool = False,
 ) -> AnalyzeReport:
     """Recompute periodograms, transit shapes/matches, period estimates and (via
     :func:`~relphot.db.refresh.refresh_objects`) PERIOD for objects needing analysis.
@@ -1574,13 +1703,20 @@ def analyze(
     ``obj_ids`` (given verbatim) takes priority over ``all_candidates``
     (every planet-host/variable/detected object) over the default (only
     those with no periodogram row, or touched since the oldest one --
-    see :mod:`relphot.db.analyze`'s module docstring). ``workers`` is the
-    number of :class:`~concurrent.futures.ProcessPoolExecutor` worker
+    new data or a person's VAR verdict; see :mod:`relphot.db.analyze`'s module docstring).
+    ``workers`` is the number of :class:`~concurrent.futures.ProcessPoolExecutor` worker
     processes (default: ``os.cpu_count()``); ``1`` runs everything in this
     process. Work is committed one chunk of ``chunk_size`` objects at a
     time, so an interrupted run keeps every chunk already committed. Afterwards the
     cross-candidate check (:mod:`relphot.db.coincidence`) re-judges every night with a transit
     shape of a target object, in one further transaction.
+
+    ``keep_vetted`` leaves the events a person has vetted (:mod:`relphot.db.vetted`) exactly as
+    they are: their ``transit_shape`` row is not refit, their verdict (``auto_status`` /
+    ``auto_reason``) and ``transit_coincidence`` row are not rewritten; their stored shapes still
+    take part in the object's ``transit_match`` rows (recomputed from the stored shapes) and in the
+    look-alike counts of the other events. Everything about the unvetted events and the objects'
+    periodograms is recomputed as usual.
     """
     t0 = time.monotonic()
     settings = settings if settings is not None else Settings()
@@ -1607,7 +1743,13 @@ def analyze(
                     ls_fap_threshold=db_settings.ls_fap_threshold,
                     class_multinight_kinds=db_settings.class_multinight_kinds,
                 )
-                tasks = _fetch_chunk_data(conn, chunk, db_settings)
+                frozen: set[int] = set()
+                if keep_vetted:
+                    with conn.cursor() as cur:
+                        frozen = vetted_det_ids(cur, obj_ids=chunk)
+                tasks = _fetch_chunk_data(
+                    conn, chunk, db_settings, settings.search, exclude_det_ids=frozen
+                )
                 if executor is not None and len(tasks) > 1:
                     results = list(executor.map(_compute_object, tasks.values()))
                 else:
@@ -1624,8 +1766,9 @@ def analyze(
                         {"obj_ids": obj_id_list},
                     )
                     cur.execute(
-                        "DELETE FROM relphot.transit_shape WHERE obj_id = ANY(%(obj_ids)s)",
-                        {"obj_ids": obj_id_list},
+                        "DELETE FROM relphot.transit_shape "
+                        "WHERE obj_id = ANY(%(obj_ids)s) AND det_id <> ALL(%(frozen)s)",
+                        {"obj_ids": obj_id_list, "frozen": sorted(frozen)},
                     )
                     insert_rows = []
                     shape_rows = []
@@ -1637,7 +1780,8 @@ def analyze(
                         lower_limit_rows.extend(
                             (bool(sh["t14_lower_limit"]), sh["det_id"]) for sh in result.shapes
                         )
-                        match_rows.extend(_match_values(obj_id, m) for m in result.matches)
+                        if not keep_vetted:
+                            match_rows.extend(_match_values(obj_id, m) for m in result.matches)
                         est = result.estimate
                         if est is not None:
                             estimate_rows.append(_estimate_values(obj_id, est))
@@ -1682,6 +1826,10 @@ def analyze(
                     if match_rows:
                         cur.executemany(_MATCH_INSERT_SQL, match_rows)
                         n_matches += len(match_rows)
+                    if keep_vetted:
+                        # the frozen shapes were not refit: match from every stored shape
+                        for obj_id in obj_id_list:
+                            n_matches += recompute_matches(conn, obj_id, db_settings)
                     if estimate_rows:
                         cur.executemany(_ESTIMATE_INSERT_SQL, estimate_rows)
                         n_estimates += len(estimate_rows)
@@ -1700,19 +1848,49 @@ def analyze(
             executor.shutdown(wait=True)
 
     n_coincidence_rejected = n_coincidence_nights = 0
+    n_auto_rejected = n_edge_outlier = n_no_dip = n_no_baseline = n_variability = 0
+    n_psf_systematic = n_data_gap = n_known_variable = 0
     try:
         night_ids = _coincidence_night_ids(conn, target_ids)
         if night_ids:
-            coincidence_report = update_coincidence(conn, night_ids, db_settings)
-            n_coincidence_rejected = coincidence_report.n_rejected
-            n_coincidence_nights = coincidence_report.n_nights
-            if coincidence_report.changed_obj_ids:
+            skip: set[int] = set()
+            if keep_vetted:
+                with conn.cursor() as cur:
+                    skip = vetted_det_ids(cur, night_ids=night_ids)
+            verdict_report = update_auto_verdicts(
+                conn, night_ids, db_settings, skip, settings.search
+            )
+            n_coincidence_rejected = verdict_report.n_coincidence
+            n_coincidence_nights = verdict_report.n_nights
+            n_auto_rejected = verdict_report.n_rejected
+            n_edge_outlier = verdict_report.n_edge_outlier
+            n_no_dip = verdict_report.n_no_dip
+            n_no_baseline = verdict_report.n_no_baseline
+            n_variability = verdict_report.n_variability
+            n_psf_systematic = verdict_report.n_psf_systematic
+            n_data_gap = verdict_report.n_data_gap
+            n_known_variable = verdict_report.n_known_variable
+            if verdict_report.changed_obj_ids:
                 refresh_objects(
-                    conn, coincidence_report.changed_obj_ids,
+                    conn, verdict_report.changed_obj_ids,
                     bls_min_snr=db_settings.bls_min_snr,
                     ls_fap_threshold=db_settings.ls_fap_threshold,
                     class_multinight_kinds=db_settings.class_multinight_kinds,
                 )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    # after the coincidence check: an auto-rejected event is not eligible for a family
+    # (imported here: relphot.db.families builds on this module's fitting helpers)
+    from relphot.db.families import update_families
+
+    n_repeat_links = n_repeat_families = 0
+    try:
+        repeat_report = update_families(conn, target_ids, db_settings)
+        n_repeat_links = repeat_report.n_links
+        n_repeat_families = repeat_report.n_families
         conn.commit()
     except Exception:
         conn.rollback()
@@ -1723,4 +1901,9 @@ def analyze(
         n_bls=n_bls, n_coarsened=n_coarsened, elapsed_s=time.monotonic() - t0,
         n_transit_shapes=n_shapes, n_transit_matches=n_matches, n_period_estimates=n_estimates,
         n_coincidence_rejected=n_coincidence_rejected, n_coincidence_nights=n_coincidence_nights,
+        n_auto_rejected=n_auto_rejected, n_edge_outlier=n_edge_outlier, n_no_dip=n_no_dip,
+        n_no_baseline=n_no_baseline, n_variability=n_variability,
+        n_psf_systematic=n_psf_systematic, n_data_gap=n_data_gap,
+        n_known_variable=n_known_variable,
+        n_repeat_links=n_repeat_links, n_repeat_families=n_repeat_families,
     )

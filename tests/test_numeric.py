@@ -26,6 +26,29 @@ def test_nanmedian_quiet_all_nan_no_warning() -> None:
         assert len(w) == 0, "nanmedian_quiet should suppress RuntimeWarning for all-NaN input"
 
 
+def test_nanmedian_quiet_long_axis_matches_numpy_exactly() -> None:
+    """Axes past numpy's slow-path threshold use the sorted implementation: same values."""
+    rng = np.random.default_rng(1)
+    for dtype in (np.float32, np.float64):
+        for shape, axis in (((700, 9), 0), ((9, 650), 1), ((3, 700, 4), 1), ((600, 5), 0)):
+            arr = rng.normal(size=shape).astype(dtype)
+            arr[rng.random(shape) < 0.3] = np.nan
+            lines = np.moveaxis(arr, axis, -1)  # a view: edits land in ``arr``
+            lines[(0,) * (lines.ndim - 1)] = np.nan  # an all-NaN slice
+            single = lines[(1,) * (lines.ndim - 1)]
+            single[:] = np.nan
+            single[3] = 3.5  # a slice with one valid value
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", category=RuntimeWarning)
+                expected = np.nanmedian(arr, axis=axis)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", category=RuntimeWarning)
+                got = nanmedian_quiet(arr, axis=axis)
+            assert not caught
+            assert got.dtype == expected.dtype
+            np.testing.assert_array_equal(got, expected)
+
+
 def test_mad_sigma_standard_normal() -> None:
     """MAD sigma of N(0,1) sample within 0.03 of 1.0."""
     rng = np.random.default_rng(seed=42)
@@ -177,6 +200,49 @@ def test_fit_noise_floor_no_bins() -> None:
     floor_func = fit_noise_floor(mag, sigma, valid, n_bins=5, min_bin_stars=10)
     result = floor_func(np.array([2.0]))
     assert np.isnan(result[0])
+
+
+def test_fit_noise_floor_small_sample_caps_bins() -> None:
+    """45 valid stars, n_bins=20, min_bin_stars=5: bins capped to 9, the floor is finite."""
+    mag = np.linspace(10.0, 18.0, 45)
+    sigma = 1e-3 * 10.0 ** (0.2 * (mag - 15.0))
+    floor_func = fit_noise_floor(mag, sigma, np.ones(45, dtype=bool), n_bins=20, min_bin_stars=5)
+    test_mags = np.array([11.0, 13.0, 15.0, 17.0])
+    expected = 1e-3 * 10.0 ** (0.2 * (test_mags - 15.0))
+    assert np.all(np.abs(floor_func(test_mags) - expected) / expected < 0.1)
+
+
+def test_fit_noise_floor_cap_inactive_for_large_sample() -> None:
+    """For n_valid >= n_bins * min_bin_stars the floor equals the explicit-edge (uncapped) fit."""
+    rng = np.random.default_rng(seed=7)
+    mag = rng.uniform(10.0, 20.0, 200)
+    sigma = 1e-3 * 10.0 ** (0.2 * (mag - 15.0)) * (1 + 0.1 * rng.standard_normal(200))
+    valid = np.ones(200, dtype=bool)
+    valid[::10] = False  # 180 valid >= 8 * 10
+    floor_func = fit_noise_floor(mag, sigma, valid, n_bins=8, min_bin_stars=10)
+    edges = quantile_bin_edges(mag[valid], 8)
+    centres, floors = [], []
+    for i in range(len(edges) - 1):
+        hi = (mag <= edges[i + 1]) if i == len(edges) - 2 else (mag < edges[i + 1])
+        in_bin = valid & (mag >= edges[i]) & hi
+        centres.append((edges[i] + edges[i + 1]) / 2.0)
+        floors.append(nanmedian_quiet(np.log10(sigma[in_bin])))
+    test_mags = np.linspace(9.0, 21.0, 25)
+    expected = 10.0 ** np.interp(test_mags, centres, floors)
+    np.testing.assert_array_equal(floor_func(test_mags), expected)
+
+
+def test_fit_noise_floor_fewer_valid_than_min_bin_stars() -> None:
+    """4 valid stars with min_bin_stars=5 give NaN; 5 valid stars give a finite floor."""
+    mag = np.linspace(10.0, 18.0, 50)
+    sigma = np.full_like(mag, 1e-3)
+    valid = np.zeros(50, dtype=bool)
+    valid[:4] = True
+    m = np.array([10.5])
+    assert np.isnan(fit_noise_floor(mag, sigma, valid, n_bins=20, min_bin_stars=5)(m)[0])
+    valid[4] = True
+    floor_func = fit_noise_floor(mag, sigma, valid, n_bins=20, min_bin_stars=5)
+    np.testing.assert_allclose(floor_func(m), 1e-3)
 
 
 def test_unit_vectors_basic() -> None:

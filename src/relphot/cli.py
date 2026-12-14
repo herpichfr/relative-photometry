@@ -29,12 +29,14 @@ from relphot.comparison import select_comparison_stars
 from relphot.config import Settings, load_settings
 from relphot.cotrend import compute_cbvs, detect_systematic_frames, select_star_epochs
 from relphot.eligibility import star_eligibility
-from relphot.exceptions import ComparisonError, RelphotError
+from relphot.exceptions import ComparisonError, MembersError, RelphotError
+from relphot.flagrelax import resolve_flag_relaxation
 from relphot.ingest import read_catalogs
 from relphot.io import (
     load_lightcurves_npz,
     load_night,
     load_reference,
+    load_reference_stars,
     save_decorrelation_report,
     save_lightcurve_table,
     save_lightcurves_npz,
@@ -44,6 +46,12 @@ from relphot.io import (
 )
 from relphot.lightcurve import compute_light_curves
 from relphot.match import match_night
+from relphot.members import (
+    build_members,
+    members_path_for,
+    recover_reference_stars,
+    save_members_npz,
+)
 from relphot.multinight import (
     build_multinight_lightcurves,
     check_compatible,
@@ -72,14 +80,17 @@ from relphot.multinight_search import (
 )
 from relphot.numeric import nanmedian_quiet
 from relphot.reference import build_references, select_candidates, select_reference_frames_and_stars
+from relphot.repeat import parse_when as _parse_when
 from relphot.stats import (
     best_aperture_per_star,
+    bright_star_floor,
     build_diagnostics_table,
     compute_star_stats,
     plot_rms_vs_magnitude,
     select_best_aperture,
 )
 from relphot.tiles import build_tilemap
+from relphot.transit_neighbour import flag_neighbour_shared_events
 from relphot.transit_search import (
     FLAG_NEIGHBOUR_BLEND,
     FLAG_TOO_DEEP,
@@ -95,6 +106,7 @@ from relphot.variables import (
     compute_star_variability,
     flag_known_variables,
     plot_variable_star,
+    tile_seeing,
 )
 
 logger = logging.getLogger(__name__)
@@ -166,6 +178,29 @@ def _write_reference_csv(night, tilemap, result, aper: int, frame_selection, pat
                 ])
 
 
+def _write_frames_csv(night, frame_selection, path: Path) -> None:
+    """Write one row per frame: kept/dropped and the frame-quality metrics, z-scores and reason."""
+    quality = frame_selection.quality
+    metric_names = ("scatter", "transparency", "fwhm", "sky")
+    with path.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([
+            "frame", "file", "bjd_tdb", "airmass", "kept", *metric_names,
+            *(f"z_{name}" for name in metric_names), "flagged", "quality_dropped", "reason",
+        ])
+        for j, meta in enumerate(night.frame_meta):
+            row = [
+                j, meta.file.name, meta.bjd_tdb, meta.airmass, int(frame_selection.frame_kept[j]),
+            ]
+            if quality is None:
+                row += [""] * (2 * len(metric_names) + 3)
+            else:
+                row += [getattr(quality, name)[j] for name in metric_names]
+                row += [quality.z[j, k] for k in range(len(metric_names))]
+                row += [int(quality.flagged[j]), int(quality.dropped[j]), quality.reason[j]]
+            writer.writerow(row)
+
+
 def _run_ingest(args: argparse.Namespace) -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -176,6 +211,10 @@ def _run_ingest(args: argparse.Namespace) -> int:
     except RelphotError:
         logger.exception("failed to load config %s", args.config)
         return 1
+
+    if args.photometry is not None:
+        settings = replace(settings, catalog=replace(settings.catalog, photometry=args.photometry))
+    logger.info("ingest: %s photometry", settings.catalog.photometry)
 
     paths = _expand_inputs(args.files)
     if not paths:
@@ -209,6 +248,7 @@ def _run_ingest(args: argparse.Namespace) -> int:
     report_path = out_path.with_suffix(".report.csv")
     _write_report_csv(night, report_path)
 
+    print(f"photometry: {settings.catalog.photometry}")
     print(f"stars before presence cut: {night.n_stars_before_cut}")
     print(f"stars after presence cut:  {night.n_stars_after_cut}")
     print(f"master frame: {night.frame_meta[night.master_frame_index].file}")
@@ -231,7 +271,7 @@ def _run_reference(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        night, _ingest_settings = load_night(args.night)
+        night, ingest_settings = load_night(args.night)
     except (OSError, RelphotError):
         logger.exception("failed to load %s", args.night)
         return 1
@@ -239,6 +279,8 @@ def _run_reference(args: argparse.Namespace) -> int:
     if night.n_aper == 0:
         logger.error("%s has no apertures", args.night)
         return 1
+    # unguided nights of a configured telescope accept the advisory FLAGS bits (hot-pixel proximity)
+    settings, relax = resolve_flag_relaxation(night, settings)
     aper = (
         args.aper if args.aper is not None else (1 if night.n_aper >= 2 else 0)
     )
@@ -270,13 +312,27 @@ def _run_reference(args: argparse.Namespace) -> int:
 
     try:
         frame_selection = select_reference_frames_and_stars(
-            night, tilemap, candidates, settings, aper
+            night, tilemap, candidates, settings, aper,
+            photometry=ingest_settings.catalog.photometry,
         )
     except RelphotError:
         logger.exception("frame/star selection failed")
         return 1
     t3 = time.monotonic()
     logger.info("frame/star selection: %.2f s", t3 - t2)
+    quality = frame_selection.quality
+    if quality is not None:
+        logger.info(
+            "frame quality (%d ensemble stars, cut %s): %d flagged, %d cut",
+            quality.n_ensemble, "applied" if quality.applied else "not applied",
+            int(quality.flagged.sum()), int(quality.dropped.sum()),
+        )
+        for j in np.nonzero(quality.flagged)[0]:
+            logger.info(
+                "frame quality: %s %s: %s",
+                night.frame_meta[j].file.name, "CUT" if quality.dropped[j] else "flagged only",
+                quality.reason[j],
+            )
     n_kept = int(np.sum(frame_selection.frame_kept))
     n_total = night.n_frames
     logger.info("frames kept: %d/%d", n_kept, n_total)
@@ -289,15 +345,22 @@ def _run_reference(args: argparse.Namespace) -> int:
     logger.info("reference: %.2f s", t4 - t3)
 
     out_path = Path(args.out)
-    save_reference(tilemap, result, settings, out_path)
+    save_reference(
+        tilemap, result, settings, out_path,
+        tile_stars=frame_selection.tile_stars, ref_aper=aper
+    )
 
     tiles_csv = out_path.with_name(f"{out_path.stem}_tiles.csv")
     tilemap.to_csv(tiles_csv)
     reference_csv = out_path.with_name(f"{out_path.stem}_reference.csv")
     _write_reference_csv(night, tilemap, result, aper, frame_selection, reference_csv)
+    frames_csv = out_path.with_name(f"{out_path.stem}_frames.csv")
+    _write_frames_csv(night, frame_selection, frames_csv)
 
     print(f"stars: {night.n_stars}, tiles: {tilemap.n_tiles}, aperture: {aper}")
     print(f"candidates: {int(candidates.sum())}")
+    if relax.applied:
+        print(relax.summary())
     print(f"frames kept: {n_kept}/{n_total}")
     n_border_ineligible = int((~eligibility.border.eligible).sum())
     print(f"border-ineligible stars: {n_border_ineligible}")
@@ -306,6 +369,7 @@ def _run_reference(args: argparse.Namespace) -> int:
     print(f"wrote {out_path}")
     print(f"wrote {tiles_csv}")
     print(f"wrote {reference_csv}")
+    print(f"wrote {frames_csv}")
     return 0
 
 
@@ -336,6 +400,9 @@ def _run_lightcurves(args: argparse.Namespace) -> int:
     if night.n_aper == 0:
         logger.error("%s has no apertures", args.night)
         return 1
+
+    # the same advisory FLAGS relaxation `relphot reference` applied to this night
+    settings, relax = resolve_flag_relaxation(night, settings)
 
     # Determine mag_aper: use the reference settings' aperture if stored
     mag_aper = (
@@ -453,6 +520,24 @@ def _run_lightcurves(args: argparse.Namespace) -> int:
         out_path,
     )
 
+    # Build and save members unless --no-members
+    if not getattr(args, 'no_members', False):
+        try:
+            tile_stars_loaded = load_reference_stars(args.reference)
+            if tile_stars_loaded is None:
+                logger.warning("reference has no star list; run 'relphot members'")
+            else:
+                tile_stars, ref_aper = tile_stars_loaded
+                members_product = build_members(
+                    night, tilemap, reference_result, tile_stars, ref_aper,
+                    comparison_result, best_aper_per_tile, settings
+                )
+                members_path = members_path_for(out_path)
+                save_members_npz(members_product, members_path)
+                print(f"wrote {members_path}")
+        except MembersError:
+            logger.exception("members traceability failed")
+
     # Save tables
     actual_fmt = settings.lightcurve.output_format
     if actual_fmt == "auto":
@@ -539,25 +624,34 @@ def _run_lightcurves(args: argparse.Namespace) -> int:
         [f"aper{int(a)}: {int(c)}" for a, c in zip(unique_best, counts, strict=False)]
     )
 
-    # Bright star floor (median RMS of brightest 1-mag bin of comparison stars)
+    # Bright star floor: median RMS of the comparison stars in a 1-mag bin that starts at
+    # a percentile of all stars with light curves (not at the brightest comparison star,
+    # which moves with the non-linearity cut), see relphot.stats.bright_star_floor
+    has_lc = tilemap.core_tile >= 0
     bright_floors = []
+    bright_bins = []
     for a in range(night.n_aper):
-        comp_mag_a = comparison_result.mag[comparison_result.mask[:, a], a]
-        comp_rms_a = star_stats.rms[comparison_result.mask[:, a], a]
-        if comp_mag_a.size > 0:
-            bright_mag = np.min(comp_mag_a)
-            bright_mask = comp_mag_a < (bright_mag + 1.0)
-            if np.any(bright_mask):
-                # rms is a fractional scatter; 1 mmag = 1.0857e-3 in flux ratio
-                bright_floor_mmag = nanmedian_quiet(comp_rms_a[bright_mask]) * 1085.7
-                bright_floors.append(f"aper{a}: {bright_floor_mmag:.1f} mmag")
+        floor_a = bright_star_floor(
+            np.where(has_lc, comparison_result.mag[:, a], np.nan),
+            star_stats.rms[:, a],
+            comparison_result.mask[:, a],
+        )
+        if floor_a is not None:
+            bright_floors.append(f"aper{a}: {floor_a.floor_mmag:.1f} mmag")
+            bright_bins.append(
+                f"aper{a}: mag {floor_a.mag_lo:.2f}..{floor_a.mag_hi:.2f}, N={floor_a.n}"
+            )
     bright_floor_str = ", ".join(bright_floors) if bright_floors else "N/A"
+    bright_bin_str = "; ".join(bright_bins) if bright_bins else "N/A"
 
     print(f"stars with light curves: {with_lc}")
+    if relax.applied:
+        print(relax.summary())
     print(f"frames kept: {kept_frames}/{total_frames}")
     print(f"comparison count range: {int(n_comp_min)}-{int(n_comp_max)}")
     print(f"best aperture histogram: {best_hist}")
     print(f"bright-star floor: {bright_floor_str}")
+    print(f"bright-star floor bins: {bright_bin_str}")
     if lc_result.err_scale is not None:
         scaled = lc_result.err_scale[np.arange(night.n_stars), np.maximum(star_best_aper, 0)]
         scaled = scaled[(star_best_aper >= 0) & (scaled > 1.0)]
@@ -571,6 +665,101 @@ def _run_lightcurves(args: argparse.Namespace) -> int:
     print(f"wrote {starstats_path}")
     print(f"wrote {diag_path}")
 
+    return 0
+
+
+def _run_members(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+
+    # Load night, reference, and light curves
+    try:
+        night, _ingest_settings = load_night(args.night)
+    except (OSError, RelphotError):
+        logger.exception("failed to load %s", args.night)
+        return 1
+
+    try:
+        tilemap, reference_result, _ref_settings = load_reference(args.reference)
+    except (OSError, RelphotError):
+        logger.exception("failed to load %s", args.reference)
+        return 1
+
+    try:
+        lc_npz = Path(args.lc_npz)
+        with np.load(lc_npz, allow_pickle=False) as data:
+            comparison_result_data = {
+                'ensemble': data['comparison_ensemble'],
+                'sigma_ensemble': data['comparison_sigma_ensemble'],
+                'mask': data['comparison_mask'],
+                'n_comparison': data['comparison_n_comparison'],
+                'n_rounds_used': data['comparison_n_rounds_used'],
+                # products written before the median default carry no method: they are weighted
+                'method': (
+                    str(data['comparison_method'])
+                    if 'comparison_method' in data.files
+                    else 'weighted_clipped_mean'
+                ),
+            }
+            best_aper_per_tile = data['best_aper_per_tile']
+    except (OSError, RelphotError):
+        logger.exception("failed to load %s", args.lc_npz)
+        return 1
+
+    try:
+        settings: Settings = load_settings(args.config)
+    except RelphotError:
+        logger.exception("failed to load config %s", args.config)
+        return 1
+    settings, _relax = resolve_flag_relaxation(night, settings)
+
+    # Load or recover reference stars
+    tile_stars_loaded = load_reference_stars(args.reference)
+    if tile_stars_loaded is not None:
+        tile_stars, ref_aper = tile_stars_loaded
+    else:
+        # Recover from reference result
+        use_variables = 'auto' if args.variables == 'auto' else args.variables
+        try:
+            tile_stars, ref_aper = recover_reference_stars(
+                night, tilemap, reference_result, settings,
+                aper=args.aper if args.aper is not None else None,
+                use_variables=use_variables
+            )
+        except MembersError:
+            logger.exception("failed to recover reference stars")
+            return 1
+
+    # Create comparison result from loaded data
+    from relphot.comparison import ComparisonResult
+    comparison_result = ComparisonResult(
+        mask=comparison_result_data['mask'],
+        ensemble=comparison_result_data['ensemble'],
+        sigma_ensemble=comparison_result_data['sigma_ensemble'],
+        sigma_star=np.zeros_like(comparison_result_data['ensemble']),
+        mag=np.zeros_like(comparison_result_data['ensemble']),
+        n_comparison=comparison_result_data['n_comparison'],
+        n_rounds_used=comparison_result_data['n_rounds_used'],
+        method=comparison_result_data['method'],
+    )
+
+    # Build members
+    try:
+        members_product = build_members(
+            night, tilemap, reference_result, tile_stars, ref_aper,
+            comparison_result, best_aper_per_tile, settings
+        )
+    except MembersError:
+        logger.exception("failed to build members")
+        return 1
+
+    # Save members
+    out_path = (
+        members_path_for(args.lc_npz) if args.out is None else Path(args.out)
+    )
+    save_members_npz(members_product, out_path)
+    print(f"wrote {out_path}")
     return 0
 
 
@@ -597,9 +786,23 @@ def _frame_error_scale_at_tc(tilemap, transit_result, night) -> np.ndarray:
     return out
 
 
+def _partner_gaia_ids(shared_event, neighbour) -> np.ndarray:
+    """Gaia DR3 id of each star's neighbour-shared-event partner ('' without a partner)."""
+    return np.array(
+        [str(neighbour.gaia_id[p]) if p >= 0 else "" for p in shared_event.partner], dtype=object
+    )
+
+
+def _edge_clip_strings(transit_result, n_stars: int) -> np.ndarray:
+    """Per star, the comma-joined BJDs of the edge epochs excluded from its search ('' if none)."""
+    per_star = transit_result.edge_clip_bjd or [()] * n_stars
+    return np.array([",".join(f"{b:.6f}" for b in bjds) for bjds in per_star], dtype=object)
+
+
 def _search_table_columns(
     night, tilemap, comparison_result, star_stats, star_best_aper,
     transit_result, variability_result, variable_match, planet_match, neighbour,
+    shared_event,
 ):
     """One row per star: every Stage-6 metric, for ``search_metrics.parquet``."""
     n_stars = night.n_stars
@@ -643,6 +846,23 @@ def _search_table_columns(
             [flags_to_string(int(b)) for b in transit_result.flags], dtype=object
         ),
         "transit_candidate": transit_result.candidate,
+        "transit_r90_evaluated": transit_result.r90_evaluated,
+        "transit_r90_pass": transit_result.r90_pass,
+        "transit_top1_share": transit_result.top1_share,
+        "transit_top3_share": transit_result.top3_share,
+        "transit_reg_dchi2_ratio": transit_result.reg_dchi2_ratio,
+        "transit_reg_depth_ratio": transit_result.reg_depth_ratio,
+        "transit_clip3_dchi2": transit_result.clip3_dchi2,
+        "transit_dbic_flat": transit_result.dbic_flat,
+        "transit_edge_clip_bjd": _edge_clip_strings(transit_result, n_stars),
+        "transit_shared_partner": shared_event.partner,
+        "transit_shared_sep_arcsec": shared_event.sep_arcsec,
+        "transit_shared_depth": shared_event.depth,
+        "transit_shared_dip_sigma": shared_event.dip_sigma,
+        "transit_shared_dtc_hours": shared_event.dtc_hours,
+        "transit_shared_deficit_ratio": shared_event.deficit_ratio,
+        "transit_shared_is_source": shared_event.is_source,
+        "transit_shared_gaia_id": _partner_gaia_ids(shared_event, neighbour),
         "variability_searched": variability_result.searched,
         "variability_rms_robust": variability_result.rms_robust,
         "variability_rms_std": variability_result.rms_std,
@@ -656,6 +876,8 @@ def _search_table_columns(
         "variability_trend_slope": variability_result.trend_slope,
         "variability_trend_significance": variability_result.trend_significance,
         "variability_systematic_excluded": variability_result.systematic_excluded,
+        "variability_seeing_corr": variability_result.seeing_corr,
+        "variability_seeing_excluded": variability_result.seeing_excluded,
         "variability_candidate": variability_result.variable_candidate,
         "variability_class": np.array(variability_result.variable_class, dtype=object),
         "known_variable": variable_match.matched,
@@ -727,7 +949,7 @@ def _run_search(args: argparse.Namespace) -> int:
         )
 
     try:
-        night, _ingest_settings = load_night(args.night)
+        night, ingest_settings = load_night(args.night)
     except (OSError, RelphotError):
         logger.exception("failed to load %s", args.night)
         return 1
@@ -767,9 +989,14 @@ def _run_search(args: argparse.Namespace) -> int:
         "transit search: %.2f s (%d candidates)", t2 - t1, int(transit_result.candidate.sum())
     )
 
+    seeing = (
+        tile_seeing(night, tilemap, ingest_settings.catalog.photometry)
+        if settings.search.seeing_guard
+        else None
+    )
     variability_result = compute_star_variability(
         night, tilemap, comparison_result, cotrend_result, lc, lc_err, epoch_ok, frame_kept,
-        star_best_aper, systematic_frames, settings,
+        star_best_aper, systematic_frames, settings, seeing=seeing,
     )
     t3 = time.monotonic()
     logger.info(
@@ -805,12 +1032,25 @@ def _run_search(args: argparse.Namespace) -> int:
     )
     transit_result.flags[blend] |= FLAG_NEIGHBOUR_BLEND
 
+    # Informational NEIGHBOUR_SHARED_EVENT: a neighbouring star also dims in the candidate's
+    # window (one star's eclipse leaking into the other's aperture). Candidates only.
+    t_shared0 = time.monotonic()
+    shared_event = flag_neighbour_shared_events(
+        night, tilemap, cotrend_result, lc, lc_err, epoch_ok, frame_kept, star_best_aper,
+        transit_result, settings,
+    )
+    shared_gaia_id = _partner_gaia_ids(shared_event, neighbour)
+    logger.info("neighbour shared events: %.2f s", time.monotonic() - t_shared0)
+
     # Route TOO_DEEP transit events to variables (as eclipsing). A star the
     # variability search independently calls variable -- or that a catalogue
     # already lists as a known variable of a disqualifying type -- is also
     # listed as a variable, but it stays a transit candidate: a planet host can
     # be variable too, and a multi-planet system can show events of different
-    # depth. Its transit events only carry the informational ON_VARIABLE flag.
+    # depth. Its transit events only carry the informational ON_VARIABLE flag here;
+    # ``relphot db analyze`` then auto-rejects the events of a known variable on the
+    # nights of ``db.auto_known_var_telescopes`` (T80S; KNOWN_VARIABLE, not a planet
+    # host or a long-period variable). The search itself is unchanged.
     variable_candidate = variability_result.variable_candidate.copy()
     variable_class = list(variability_result.variable_class)
     too_deep = (transit_result.flags & FLAG_TOO_DEEP).astype(bool) & transit_result.searched
@@ -844,6 +1084,7 @@ def _run_search(args: argparse.Namespace) -> int:
 
     # --- transit candidates ---
     transit_rows = []
+    edge_clip_strs = _edge_clip_strings(transit_result, night.n_stars)
     cand_idx = np.nonzero(transit_result.candidate)[0]
     for i in cand_idx:
         t_tile = int(tilemap.core_tile[i])
@@ -874,6 +1115,24 @@ def _run_search(args: argparse.Namespace) -> int:
             "tier": tier_for_flags(int(transit_result.flags[i])),
             "coverage": float(transit_result.coverage[i]),
             "best_aperture": int(transit_result.aper[i]),
+            "r90_pass": (
+                bool(transit_result.r90_pass[i]) if transit_result.r90_evaluated[i] else None
+            ),
+            "top1_share": float(transit_result.top1_share[i]),
+            "top3_share": float(transit_result.top3_share[i]),
+            "reg_dchi2_ratio": float(transit_result.reg_dchi2_ratio[i]),
+            "reg_depth_ratio": float(transit_result.reg_depth_ratio[i]),
+            "clip3_dchi2": float(transit_result.clip3_dchi2[i]),
+            "dbic_flat": float(transit_result.dbic_flat[i]),
+            "edge_clip_bjd": str(edge_clip_strs[i]),
+            "shared_partner": int(shared_event.partner[i]),
+            "shared_sep_arcsec": float(shared_event.sep_arcsec[i]),
+            "shared_depth": float(shared_event.depth[i]),
+            "shared_dip_sigma": float(shared_event.dip_sigma[i]),
+            "shared_dtc_hours": float(shared_event.dtc_hours[i]),
+            "shared_deficit_ratio": float(shared_event.deficit_ratio[i]),
+            "shared_is_source": bool(shared_event.is_source[i]),
+            "shared_gaia_id": str(shared_gaia_id[i]),
             "known_planet_name": str(planet_match.name[i]),
             "known_planet_period_days": float(planet_match.period_days[i]),
             "known_planet_is_toi": bool(planet_match.is_toi[i]),
@@ -968,6 +1227,7 @@ def _run_search(args: argparse.Namespace) -> int:
             "ls_fap": float(variability_result.ls_fap[i]),
             "amplitude": float(variability_result.amplitude[i]),
             "trend_significance": float(variability_result.trend_significance[i]),
+            "seeing_corr": float(variability_result.seeing_corr[i]),
             "variable_class": variable_class[i],
             "known": known,
             "known_name": str(variable_match.name[i]) or str(planet_match.name[i]),
@@ -1035,6 +1295,7 @@ def _run_search(args: argparse.Namespace) -> int:
     columns = _search_table_columns(
         night, tilemap, comparison_result, star_stats, star_best_aper,
         transit_result, variability_result, variable_match, planet_match, neighbour,
+        shared_event,
     )
     metrics_path = Path(args.lc).with_suffix("")
     metrics_out = metrics_path.with_name(f"{metrics_path.name}_search_metrics")
@@ -1132,7 +1393,9 @@ def _run_multinight(args: argparse.Namespace) -> int:
     floor_csv = out_stem.with_name(f"{out_stem.name}_floor.csv")
     save_floor_report(floor_csv, tie)
 
-    stars_path, lc_path = save_multinight_tables(out_stem, xmatch, tie, mlc, args.format)
+    stars_path, lc_path = save_multinight_tables(
+        out_stem, xmatch, tie, mlc, args.format, write_lightcurves=args.lightcurves_table
+    )
 
     valid_aper = mlc.aperture[mlc.aperture >= 0]
     a_report = int(np.argmax(np.bincount(valid_aper))) if valid_aper.size else 0
@@ -1167,7 +1430,8 @@ def _run_multinight(args: argparse.Namespace) -> int:
     print(f"wrote {tie_csv}")
     print(f"wrote {floor_csv}")
     print(f"wrote {stars_path}")
-    print(f"wrote {lc_path}")
+    if lc_path is not None:
+        print(f"wrote {lc_path}")
     if plot_path is not None:
         print(f"wrote {plot_path}")
     return 0
@@ -1347,11 +1611,233 @@ def _run_db_load_night(args: argparse.Namespace) -> int:
                 f"detections(transit={report.n_transit_detections},"
                 f"variable={report.n_variable_detections}) "
                 f"catalog_matches={report.n_catalog_matches} "
+                f"members(ref={report.n_reference_members},comp={report.n_comparison_members}) "
                 f"elapsed={report.elapsed_s:.1f}s"
             )
     finally:
         conn.close()
     return exit_code
+
+
+def _run_db_reload_search(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+
+    try:
+        from relphot.db import connect
+        from relphot.db.reload_search import reload_search_detections
+    except ImportError:
+        logger.error("the 'db' extra is required: pip install 'relphot[db]'")
+        return 1
+
+    try:
+        settings: Settings = load_settings(args.config)
+    except RelphotError:
+        logger.exception("failed to load config %s", args.config)
+        return 1
+
+    try:
+        conn = connect(args.dsn)
+    except RelphotError:
+        logger.exception("failed to connect to the database")
+        return 1
+
+    exit_code = 0
+    try:
+        for night_dir in args.night_dirs:
+            try:
+                report = reload_search_detections(
+                    conn, night_dir, lc_stem=args.lc_stem, settings=settings
+                )
+            except (OSError, RelphotError):
+                logger.exception("failed to reload the search events of %s", night_dir)
+                exit_code = 1
+                continue
+            print(
+                f"{night_dir}: night_id={report.night_id} label={report.label} "
+                f"unvetted_replaced={report.n_deleted} new={report.n_inserted} "
+                f"vetted_kept={report.n_vetted_kept} "
+                f"new_skipped_vetted={report.n_skipped_vetted} "
+                f"new_skipped_no_star={report.n_skipped_no_star} "
+                f"var_unvetted_replaced={report.n_var_deleted} var_new={report.n_var_inserted} "
+                f"var_vetted_kept={report.n_var_vetted_kept} "
+                f"var_new_skipped_vetted={report.n_var_skipped_vetted} "
+                f"var_new_skipped_no_star={report.n_var_skipped_no_star} "
+                f"catalog_rows={report.n_catalog_rows} gaia_rows={report.n_gaia_rows} "
+                f"elapsed={report.elapsed_s:.1f}s"
+            )
+    finally:
+        conn.close()
+    return exit_code
+
+
+def _run_db_scan_raw(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+
+    try:
+        from relphot.db.raw_profiles import default_archives
+        from relphot.db.scan_raw import dry_run_scan, renormalise, scan_raw
+    except ImportError:
+        logger.error("the 'db' extra is required: pip install 'relphot[db]'")
+        return 1
+
+    available = default_archives(args.root)
+    names = args.archive or list(available)
+    unknown = [n for n in names if n not in available]
+    if unknown:
+        logger.error("unknown archive(s) %s; known: %s", ", ".join(unknown), ", ".join(available))
+        return 1
+    archives = [available[n] for n in names]
+
+    if args.dry_run:
+        reports = dry_run_scan(archives, nights=args.night, workers=args.workers)
+        _print_raw_scan(reports)
+        return 0
+
+    try:
+        from relphot.db import connect
+
+        conn = connect(args.dsn)
+    except (ImportError, RelphotError):
+        logger.exception("failed to connect to the database")
+        return 1
+    try:
+        if args.renormalise:
+            print(f"renormalised {renormalise(conn, archives)} frames from their stored headers")
+            return 0
+        report = scan_raw(
+            conn, archives, nights=args.night, force=args.force, workers=args.workers,
+            link=not args.no_link,
+        )
+    finally:
+        conn.close()
+    _print_raw_scan(report.nights)
+    print(f"status rows changed: {report.n_status_changed}")
+    if report.link is not None:
+        print(
+            f"relphot.frame linked to raw: {report.link.linked} linked, "
+            f"{report.link.unlinked} unlinked {report.link.examples}"
+        )
+    return 0
+
+
+def _print_raw_scan(nights: list) -> None:
+    for n in nights:
+        counts = " ".join(f"{k}={v}" for k, v in sorted(n.statuses.items()))
+        marker = f" UNUSABLE.txt: {n.marker[:60]}" if n.marker else ""
+        print(
+            f"{n.archive} {n.night_label}: files={n.n_files} new={n.n_new} changed={n.n_changed} "
+            f"vanished={n.n_vanished} headers_read={n.n_read} reduced_dir={n.has_reduced_dir} "
+            f"{counts}{marker}"
+        )
+    totals: dict[str, list[int]] = {}
+    for n in nights:
+        entry = totals.setdefault(n.archive, [0, 0])
+        entry[0] += n.n_files
+        entry[1] += 1
+    for archive, (n_files, n_nights) in totals.items():
+        print(f"{archive}: {n_files} files in {n_nights} nights")
+
+
+def _run_db_raw_rule(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+
+    try:
+        from datetime import datetime
+
+        from relphot.db import connect
+        from relphot.db.raw_rules import add_rule, list_rules, remove_rule
+        from relphot.db.raw_status import Rule
+        from relphot.db.scan_raw import recompute_status
+    except ImportError:
+        logger.error("the 'db' extra is required: pip install 'relphot[db]'")
+        return 1
+
+    try:
+        conn = connect(args.dsn)
+    except RelphotError:
+        logger.exception("failed to connect to the database")
+        return 1
+    try:
+        if args.raw_rule_command == "list":
+            for rule in list_rules(conn):
+                print(
+                    f"{rule.rule_id}\t{'on' if rule.active else 'off'}\t{rule.source}\t"
+                    f"{rule.archive}\tnight={rule.night_label}\tobject={rule.object}\t"
+                    f"type={rule.frame_type}\tfrom={rule.date_obs_from}\tto={rule.date_obs_to}\t"
+                    f"{rule.reason}\t{rule.note}"
+                )
+            return 0
+        if args.raw_rule_command == "rm":
+            if not remove_rule(conn, args.rule_id):
+                logger.error("no rule %d", args.rule_id)
+                return 1
+            changed = recompute_status(conn)
+            print(f"removed rule {args.rule_id}; {changed} frame statuses changed")
+            return 0
+        try:
+            rule = Rule(
+                rule_id=None, archive=args.archive, night_label=args.night, object=args.object,
+                frame_type=args.frame_type,
+                date_obs_from=None if args.after is None else datetime.fromisoformat(args.after),
+                date_obs_to=None if args.before is None else datetime.fromisoformat(args.before),
+                reason=args.reason, note=args.note,
+            )
+            rule_id = add_rule(conn, rule)
+        except (ValueError, RelphotError) as exc:
+            logger.error("cannot add the rule: %s", exc)
+            return 1
+        changed = recompute_status(conn, args.archive)
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM relphot.raw_frame WHERE rule_id = %s", (rule_id,))
+            (n_excluded,) = cur.fetchone()
+        print(f"added rule {rule_id}: {n_excluded} frames excluded, {changed} statuses changed")
+    finally:
+        conn.close()
+    return 0
+
+
+def _run_db_load_members(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+
+    try:
+        from relphot.db import connect, load_members
+    except ImportError:
+        logger.error("the 'db' extra is required: pip install 'relphot[db]'")
+        return 1
+
+    try:
+        conn = connect(args.dsn)
+    except RelphotError:
+        logger.exception("failed to connect to the database")
+        return 1
+
+    try:
+        report = load_members(
+            conn, args.night_dir, lc_stem=args.lc_stem,
+        )
+    except RelphotError:
+        logger.exception("failed to load members for %s", args.night_dir)
+        return 1
+    finally:
+        conn.close()
+
+    print(
+        f"{args.night_dir}: night_id={report.night_id} "
+        f"tiles={report.n_tiles} tile_lc={report.n_tile_lc} "
+        f"reference_members={report.n_reference_members} "
+        f"comparison_members={report.n_comparison_members} "
+        f"linked={report.n_linked} unlinked={report.n_unlinked} "
+        f"elapsed={report.elapsed_s:.1f}s"
+    )
+    return 0
 
 
 def _run_db_load_multinight(args: argparse.Namespace) -> int:
@@ -1430,7 +1916,7 @@ def _run_db_analyze(args: argparse.Namespace) -> int:
     try:
         report = analyze(
             conn, all_candidates=args.all, obj_ids=args.obj_id, settings=settings,
-            workers=args.workers,
+            workers=args.workers, keep_vetted=args.keep_vetted,
         )
     finally:
         conn.close()
@@ -1442,6 +1928,12 @@ def _run_db_analyze(args: argparse.Namespace) -> int:
         f"period_estimates={report.n_period_estimates} "
         f"coincidence_rejected={report.n_coincidence_rejected} "
         f"coincidence_nights={report.n_coincidence_nights} "
+        f"auto_rejected={report.n_auto_rejected} edge_outlier={report.n_edge_outlier} "
+        f"no_dip={report.n_no_dip} no_baseline={report.n_no_baseline} "
+        f"variability={report.n_variability} psf_systematic={report.n_psf_systematic} "
+        f"data_gap={report.n_data_gap} "
+        f"known_variable={report.n_known_variable} "
+        f"repeat_links={report.n_repeat_links} repeat_families={report.n_repeat_families} "
         f"coarsened={report.n_coarsened} elapsed={report.elapsed_s:.1f}s"
     )
     return 0
@@ -1499,6 +1991,154 @@ def _run_db_reprocess(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_db_families(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+
+    try:
+        from relphot.db import connect
+        from relphot.db.families import compute_families, summarize, update_families
+    except ImportError:
+        logger.error("the 'db' extra is required: pip install 'relphot[db]'")
+        return 1
+
+    try:
+        settings: Settings = load_settings(args.config)
+    except RelphotError:
+        logger.exception("failed to load config %s", args.config)
+        return 1
+
+    try:
+        conn = connect(args.dsn)
+    except RelphotError:
+        logger.exception("failed to connect to the database")
+        return 1
+
+    t0 = time.monotonic()
+    try:
+        if args.dry_run:
+            # SELECTs only, and the connection says so
+            conn.read_only = True
+            report = summarize(compute_families(conn, args.obj_id, settings.db))
+        else:
+            if args.obj_id is None:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT DISTINCT obj_id FROM relphot.transit_shape")
+                    obj_ids = [row[0] for row in cur.fetchall()]
+            else:
+                obj_ids = args.obj_id
+            report = update_families(conn, obj_ids, settings.db)
+            conn.commit()
+    finally:
+        conn.close()
+
+    status = " ".join(f"{k}={v}" for k, v in sorted(report.alias_status.items()))
+    print(
+        f"objects={report.n_objects} events={report.n_events} links={report.n_links} "
+        f"linked={report.n_linked} families={report.n_families} "
+        f"objects_with_families={report.n_objects_with_families} aliases[{status}] "
+        f"dry_run={args.dry_run} elapsed={time.monotonic() - t0:.1f}s"
+    )
+    return 0
+
+
+def _fmt_utc(jd: float) -> str:
+    from astropy.time import Time
+
+    return Time(jd, format="jd", scale="tdb").utc.strftime("%Y-%m-%d %H:%M")
+
+
+def _run_db_predict(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+
+    try:
+        from relphot.db import connect
+        from relphot.db.families import (
+            as_family_dicts,
+            compute_families,
+            load_families,
+            predict_windows,
+        )
+    except ImportError:
+        logger.error("the 'db' extra is required: pip install 'relphot[db]'")
+        return 1
+
+    try:
+        settings: Settings = load_settings(args.config)
+    except RelphotError:
+        logger.exception("failed to load config %s", args.config)
+        return 1
+    try:
+        start = _parse_when(args.start, end=False)
+        end = _parse_when(args.end, end=True)
+    except ValueError:
+        logger.exception("cannot read --start / --end")
+        return 1
+    if not end > start:
+        logger.error("--end must be after --start")
+        return 1
+
+    try:
+        conn = connect(args.dsn)
+    except RelphotError:
+        logger.exception("failed to connect to the database")
+        return 1
+
+    try:
+        conn.read_only = True  # predicting never writes
+        if args.recompute:
+            families = as_family_dicts(conn, compute_families(conn, None, settings.db))
+            if args.accepted_only:
+                families = [f for f in families if f["accepted"]]
+        else:
+            families = load_families(
+                conn, telescope=args.telescope, accepted_only=args.accepted_only
+            )
+        if args.telescope is not None and args.recompute:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT DISTINCT sn.obj_id FROM relphot.star_night sn "
+                    "JOIN relphot.night n ON n.night_id = sn.night_id WHERE n.telescope = %s",
+                    (args.telescope,),
+                )
+                seen = {row[0] for row in cur.fetchall()}
+            families = [f for f in families if f["obj_id"] in seen]
+    finally:
+        conn.close()
+
+    names = {f["obj_id"]: f["obj_name"] for f in families}
+    windows = [
+        w for w in predict_windows(families, start, end, settings.db)
+        if w.n_aliases >= args.min_alias_frac * w.n_aliases_total
+    ]
+    header = (
+        "obj_id", "obj_name", "fam_id", "start_utc", "end_utc", "start_bjd", "end_bjd",
+        "aliases_predicting", "aliases_total", "depth", "t14_h",
+    )
+    rows = [
+        (
+            w.obj_id, names.get(w.obj_id), "" if w.fam_id is None else w.fam_id,
+            _fmt_utc(w.start), _fmt_utc(w.end), f"{w.start:.4f}", f"{w.end:.4f}", w.n_aliases,
+            w.n_aliases_total, "" if w.depth is None else f"{w.depth:.4f}",
+            ("" if w.t14_h is None else f"{w.t14_h:.2f}") + (">=" if w.t14_lower_limit else ""),
+        )
+        for w in windows
+    ]
+    if args.csv:
+        writer = csv.writer(sys.stdout)
+        writer.writerow(header)
+        writer.writerows(rows)
+    else:
+        print("\t".join(header))
+        for row in rows:
+            print("\t".join(str(x) for x in row))
+        logger.info("%d predicted windows of %d families", len(rows), len(families))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="relphot")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1516,6 +2156,15 @@ def build_parser() -> argparse.ArgumentParser:
     ingest.add_argument(
         "--np", type=int, default=4, dest="np",
         help="parallel readers (default: 4; measured optimum for this workload)",
+    )
+    ingest.add_argument(
+        "--photometry", choices=["standard", "forced"], default=None,
+        help=(
+            "which photometry to ingest (default: catalog.photometry of the config, 'standard'): "
+            "'forced' reads each frame's robo43 `forced` catalogue (*_proc_forced_catalog.csv, "
+            "else the CATALOG_FORCED extension) instead of its per-frame detections; recorded "
+            "in the night.npz settings"
+        ),
     )
     ingest.add_argument("files", nargs="+", help="catalogue files, or @list.txt")
     ingest.set_defaults(func=_run_ingest)
@@ -1581,7 +2230,32 @@ def build_parser() -> argparse.ArgumentParser:
             "star (default: the [lightcurve] inflate_errors setting, 'excess')"
         ),
     )
+    lightcurves.add_argument(
+        "--no-members", action="store_true",
+        help="skip building reference and comparison member traceability",
+    )
     lightcurves.set_defaults(func=_run_lightcurves)
+
+    members = subparsers.add_parser(
+        "members", help="trace reference and comparison stars in light curves"
+    )
+    members.add_argument("night", help="input .npz written by `relphot ingest`")
+    members.add_argument("reference", help="input .npz written by `relphot reference`")
+    members.add_argument("lc_npz", help="input .npz written by `relphot lightcurves`")
+    members.add_argument("--config", type=Path, default=None, help="TOML settings file")
+    members.add_argument(
+        "--out", default=None,
+        help="output .npz file for members (default: members_path_for(lc_npz))",
+    )
+    members.add_argument(
+        "--variables", choices=["auto", "yes", "no"], default="auto",
+        help="variable mask for recovering reference stars (default: auto, try both)",
+    )
+    members.add_argument(
+        "--aper", type=int, default=None,
+        help="aperture for recovering reference stars (default: 1 if n_aper>=2 else 0, then all)",
+    )
+    members.set_defaults(func=_run_members)
 
     search = subparsers.add_parser(
         "search", help="single-event transit search and variability characterisation"
@@ -1633,6 +2307,11 @@ def build_parser() -> argparse.ArgumentParser:
     multinight.add_argument(
         "--format", choices=["auto", "parquet", "fits"], default="auto",
         help="output table format (default: auto — parquet if pyarrow available, else fits)",
+    )
+    multinight.add_argument(
+        "--lightcurves-table", action="store_true",
+        help="also write the long-format {out}_lightcurves.* table (default: off; nothing "
+        "downstream reads it and it needs a lot of memory for many nights)",
     )
     multinight.add_argument(
         "--no-plot", action="store_true", help="skip the tie-diagnostics PNG",
@@ -1709,6 +2388,137 @@ def build_parser() -> argparse.ArgumentParser:
     )
     db_load_night.set_defaults(func=_run_db_load_night)
 
+    db_reload_search = db_subparsers.add_parser(
+        "reload-search",
+        help=(
+            "replace only the unvetted search transit events and variable detections of loaded "
+            "nights by those of their current *_search_metrics.parquet (vetted events, light "
+            "curves, ties untouched)"
+        ),
+    )
+    db_reload_search.add_argument(
+        "night_dirs", nargs="+", metavar="NIGHT_RELPHOT_DIR",
+        help="a night's relphot/ directory, as given to load-night",
+    )
+    db_reload_search.add_argument(
+        "--lc-stem", default=None,
+        help=(
+            "lc/<stem>_*.parquet stem (default: discovered; required if more than "
+            "one *_starstats.parquet is present)"
+        ),
+    )
+    db_reload_search.add_argument(
+        "--dsn", default=None,
+        help="PostgreSQL DSN (default: RELPHOT_DB_DSN or ~/.config/relphot/relphotdb.env)",
+    )
+    db_reload_search.add_argument(
+        "--config", type=Path, default=None,
+        help="TOML settings file (settings.db drives the object-flag refresh)",
+    )
+    db_reload_search.set_defaults(func=_run_db_reload_search)
+
+    db_scan_raw = db_subparsers.add_parser(
+        "scan-raw",
+        help=(
+            "inventory the raw FITS files of the archives (headers, pipeline evidence, status) "
+            "into relphot.raw_frame and link relphot.frame to them"
+        ),
+    )
+    db_scan_raw.add_argument(
+        "--archive", action="append", default=None, metavar="NAME",
+        help="archive to scan (repeatable; default: all of T80S, ROBO43)",
+    )
+    db_scan_raw.add_argument(
+        "--night", action="append", default=None, metavar="LABEL",
+        help="only this raw night directory (repeatable; default: every night)",
+    )
+    db_scan_raw.add_argument(
+        "--root", type=Path, default=Path("/mnt/sto01"),
+        help="data root holding <ARCHIVE>/raw and <ARCHIVE>/reduced (default: /mnt/sto01)",
+    )
+    db_scan_raw.add_argument(
+        "--force", action="store_true",
+        help="re-read every header and every status file, not only the changed ones",
+    )
+    db_scan_raw.add_argument(
+        "--renormalise", action="store_true",
+        help="re-derive the core columns from the stored headers (no raw file is read)",
+    )
+    db_scan_raw.add_argument(
+        "--no-link", action="store_true", help="do not link relphot.frame.raw_id afterwards"
+    )
+    db_scan_raw.add_argument(
+        "--dry-run", action="store_true",
+        help="scan in memory and print the per-night status counts; no database is used",
+    )
+    db_scan_raw.add_argument(
+        "--workers", type=int, default=8, help="header-reading threads (default: 8)"
+    )
+    db_scan_raw.add_argument(
+        "--dsn", default=None,
+        help="PostgreSQL DSN (default: RELPHOT_DB_DSN or ~/.config/relphot/relphotdb.env)",
+    )
+    db_scan_raw.set_defaults(func=_run_db_scan_raw)
+
+    db_raw_rule = db_subparsers.add_parser(
+        "raw-rule",
+        help="manage the dispositions that explain why raw science frames were not processed",
+    )
+    raw_rule_sub = db_raw_rule.add_subparsers(dest="raw_rule_command", required=True)
+    rr_add = raw_rule_sub.add_parser("add", help="add a rule (and recompute the frame statuses)")
+    rr_add.add_argument("--archive", required=True, help="archive, e.g. T80S")
+    rr_add.add_argument("--night", default=None, help="raw night directory (default: every night)")
+    rr_add.add_argument("--object", default=None, help="OBJECT / field name, e.g. MC0092")
+    rr_add.add_argument(
+        "--frame-type", default=None,
+        help="frame type the rule covers (default: science frames only)",
+    )
+    rr_add.add_argument(
+        "--before", default=None, metavar="ISO_UTC",
+        help="only frames observed before this UTC time, e.g. 2026-01-20T03:00:00Z",
+    )
+    rr_add.add_argument(
+        "--after", default=None, metavar="ISO_UTC",
+        help="only frames observed at or after this UTC time",
+    )
+    rr_add.add_argument(
+        "--reason", required=True,
+        choices=[
+            "night_unusable", "field_unusable", "block_skipped", "too_sparse",
+            "too_bad_quality", "other",
+        ],
+    )
+    rr_add.add_argument("--note", required=True, help="the reason in words")
+    rr_list = raw_rule_sub.add_parser("list", help="list all rules")
+    rr_rm = raw_rule_sub.add_parser("rm", help="delete a rule (and recompute the frame statuses)")
+    rr_rm.add_argument("rule_id", type=int)
+    for rr_parser in (rr_add, rr_list, rr_rm):
+        rr_parser.add_argument(
+            "--dsn", default=None,
+            help="PostgreSQL DSN (default: RELPHOT_DB_DSN or ~/.config/relphot/relphotdb.env)",
+        )
+        rr_parser.set_defaults(func=_run_db_raw_rule)
+
+    db_load_members = db_subparsers.add_parser(
+        "load-members", help="load reference and comparison members for a night"
+    )
+    db_load_members.add_argument(
+        "night_dir", metavar="NIGHT_RELPHOT_DIR",
+        help="a night's relphot/ directory (holding night.npz, ref.npz, lc/)",
+    )
+    db_load_members.add_argument(
+        "--lc-stem", default=None,
+        help=(
+            "lc/<stem>_*.parquet stem (default: discovered; required if more than "
+            "one *_starstats.parquet is present)"
+        ),
+    )
+    db_load_members.add_argument(
+        "--dsn", default=None,
+        help="PostgreSQL DSN (default: RELPHOT_DB_DSN or ~/.config/relphot/relphotdb.env)",
+    )
+    db_load_members.set_defaults(func=_run_db_load_members)
+
     db_analyze = db_subparsers.add_parser(
         "analyze", help="recompute periodograms and PERIOD for candidate objects"
     )
@@ -1719,6 +2529,14 @@ def build_parser() -> argparse.ArgumentParser:
     db_analyze.add_argument(
         "--obj-id", type=int, action="append", default=None, dest="obj_id",
         help="analyse only this object id (repeatable); overrides --all and the default selection",
+    )
+    db_analyze.add_argument(
+        "--keep-vetted", action="store_true",
+        help=(
+            "leave the events a person has vetted (CONFIRMED/REJECTED status or notes, RERUN "
+            "events, supersede links, objects with a night review) exactly as stored: no refit, "
+            "no automatic verdict"
+        ),
     )
     db_analyze.add_argument(
         "--workers", type=int, default=None,
@@ -1733,6 +2551,65 @@ def build_parser() -> argparse.ArgumentParser:
         help="TOML settings file (settings.db drives the period grids and thresholds)",
     )
     db_analyze.set_defaults(func=_run_db_analyze)
+
+    db_families = db_subparsers.add_parser(
+        "families",
+        help="recompute the repeated-transit-event links and families of the objects",
+    )
+    db_families.add_argument(
+        "--obj-id", type=int, action="append", default=None, dest="obj_id",
+        help="only this object id (repeatable); default: every object with a transit shape",
+    )
+    db_families.add_argument(
+        "--dry-run", action="store_true",
+        help="compute and print the counts without writing (SELECTs only)",
+    )
+    db_families.add_argument(
+        "--dsn", default=None,
+        help="PostgreSQL DSN (default: RELPHOT_DB_DSN or ~/.config/relphot/relphotdb.env)",
+    )
+    db_families.add_argument(
+        "--config", type=Path, default=None,
+        help="TOML settings file (settings.db holds the repeat_* thresholds)",
+    )
+    db_families.set_defaults(func=_run_db_families)
+
+    db_predict = db_subparsers.add_parser(
+        "predict",
+        help="print the windows in which the repeated-event families may transit in a date range",
+    )
+    db_predict.add_argument(
+        "--start", required=True, help="UTC date / date-time (YYYY-MM-DD[THH:MM]) or a BJD",
+    )
+    db_predict.add_argument(
+        "--end", required=True,
+        help="UTC date (the whole day is included) / date-time, or a BJD",
+    )
+    db_predict.add_argument(
+        "--telescope", default=None, help="only objects observed with this telescope",
+    )
+    db_predict.add_argument(
+        "--min-alias-frac", type=float, default=0.0, dest="min_alias_frac",
+        help="only windows predicted by at least this fraction of the allowed aliases",
+    )
+    db_predict.add_argument(
+        "--accepted-only", action="store_true", dest="accepted_only",
+        help="only families the person accepted (SAME on every pair)",
+    )
+    db_predict.add_argument(
+        "--recompute", action="store_true",
+        help="compute the families in memory (SELECTs only) instead of reading the stored ones",
+    )
+    db_predict.add_argument("--csv", action="store_true", help="comma-separated output")
+    db_predict.add_argument(
+        "--dsn", default=None,
+        help="PostgreSQL DSN (default: RELPHOT_DB_DSN or ~/.config/relphot/relphotdb.env)",
+    )
+    db_predict.add_argument(
+        "--config", type=Path, default=None,
+        help="TOML settings file (settings.db holds the repeat_* thresholds)",
+    )
+    db_predict.set_defaults(func=_run_db_predict)
 
     db_reprocess = db_subparsers.add_parser(
         "reprocess",

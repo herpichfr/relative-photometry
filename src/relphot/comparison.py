@@ -22,6 +22,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from relphot.exceptions import ComparisonError, ConfigError
+from relphot.flagrelax import flags_clean
 from relphot.numeric import (
     fit_noise_floor,
     mad_sigma,
@@ -38,7 +39,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: Standard error of a Gaussian sample median in units of the standard error of the mean,
+#: ``sqrt(pi / 2)`` = 1.2533.
+MEDIAN_SE_FACTOR = float(np.sqrt(np.pi / 2.0))
+
 __all__ = [
+    "MEDIAN_SE_FACTOR",
     "ComparisonResult",
     "select_comparison_pool",
     "select_comparison_stars",
@@ -70,6 +76,20 @@ class ComparisonResult:
     method: str
 
 
+def _median_ensemble(c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-frame median of ``c`` ``(n_members, n_frames)`` and the standard error of that median.
+
+    ``sigma = MEDIAN_SE_FACTOR * mad_sigma / sqrt(n)`` with ``n`` the finite members of the
+    frame and ``mad_sigma`` the 1.4826-scaled MAD across them; NaN where none is finite.
+    """
+    ens = nanmedian_quiet(c, axis=0)
+    n_used = np.count_nonzero(np.isfinite(c), axis=0)
+    mad = mad_sigma(c, axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sig = np.where(n_used > 0, MEDIAN_SE_FACTOR * mad / np.sqrt(n_used), np.nan)
+    return ens, sig
+
+
 def select_comparison_pool(
     night: MatchedNight,
     variable_mask: np.ndarray,
@@ -80,7 +100,8 @@ def select_comparison_pool(
     """Boolean mask, ``(n_stars,)``, of stars usable as comparison candidates.
 
     A pool star has: presence >= ``settings.catalog.min_presence``; ``FLAGS == 0``
-    in every frame it is present in; a NaN-aware median SNR >=
+    in every frame it is present in (the bits of ``settings.flag_relax.active_bits`` are
+    ignored, see :mod:`relphot.flagrelax`); a NaN-aware median SNR >=
     ``settings.comparison.min_snr``; (optionally) no other master star within
     ``settings.comparison.isolation_radius_arcsec``; is not flagged in
     ``variable_mask``; finite, positive flux at aperture ``aper`` wherever present;
@@ -118,7 +139,7 @@ def select_comparison_pool(
     presence_ok = night.presence >= catalog.min_presence
 
     present = night.flags != -1
-    flags_ok = np.all((night.flags == 0) | ~present, axis=1)
+    flags_ok = np.all(flags_clean(night.flags, settings.flag_relax.active_bits) | ~present, axis=1)
 
     finite_snr = np.isfinite(night.snr)
     any_snr = finite_snr.any(axis=1)
@@ -293,15 +314,7 @@ def select_comparison_stars(
                         c, w, comp.clip_sigma, comp.max_iter, axis=0
                     )
                 else:  # median
-                    ens = nanmedian_quiet(c, axis=0)
-                    n_used_per_frame = np.count_nonzero(np.isfinite(c), axis=0)
-                    mad_per_frame = mad_sigma(c, axis=0)
-                    with np.errstate(invalid="ignore", divide="ignore"):
-                        sig = np.where(
-                            n_used_per_frame > 0,
-                            mad_per_frame / np.sqrt(n_used_per_frame),
-                            np.nan,
-                        )
+                    ens, sig = _median_ensemble(c)
                     m = np.isfinite(c)
 
                 # Step 3c: Full score for every pool star
@@ -412,15 +425,7 @@ def select_comparison_stars(
                     c, w, comp.clip_sigma, comp.max_iter, axis=0
                 )
             else:  # median
-                ens = nanmedian_quiet(c, axis=0)
-                n_used_per_frame = np.count_nonzero(np.isfinite(c), axis=0)
-                mad_per_frame = mad_sigma(c, axis=0)
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    sig = np.where(
-                        n_used_per_frame > 0,
-                        mad_per_frame / np.sqrt(n_used_per_frame),
-                        np.nan,
-                    )
+                ens, sig = _median_ensemble(c)
 
             ensemble[t, :, a] = ens
             sigma_ensemble[t, :, a] = sig
