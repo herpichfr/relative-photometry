@@ -1,0 +1,1 @@
+SELECT source_id, ra, dec, parallax, parallax_error, pmra, pmdec, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag, bp_rp, ruwe, teff_gspphot, DISTANCE(POINT(322.2537644,-58.8361466), POINT(ra,dec))*3600 AS sep_arcsec FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT(322.2537644,-58.8361466), CIRCLE(ra,dec,0.004)) ORDER BY sep_arcsec
