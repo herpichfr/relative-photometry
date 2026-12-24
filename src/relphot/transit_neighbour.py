@@ -158,7 +158,7 @@ def flag_neighbour_shared_events(
             med = nanmedian_quiet(np.where(good, lc[j, :, a], np.nan))
             if not np.isfinite(med) or med == 0:
                 continue
-            n_cbv = int(np.count_nonzero(np.isfinite(cotrend_result.basis[t_tile, a, :, 0])))
+            n_cbv = cotrend_result.n_components(t_tile, a)
             err = lc_err[j, :, a] * transit_result.frame_error_scale[t_tile, a, :]
             depth_j, sigma_depth_j = depth_at_other_aperture(
                 bjd, lc[j, :, a] / med, err / med, good,

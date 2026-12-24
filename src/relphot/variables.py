@@ -765,7 +765,7 @@ def compute_star_variability(
             if t_g.shape[0] < search.min_epochs:
                 continue
 
-        n_cbv = int(np.count_nonzero(np.isfinite(cotrend_result.basis[t_tile, a, :, 0])))
+        n_cbv = cotrend_result.n_components(t_tile, a)
         cbv_rows = cotrend_result.basis[t_tile, a, :n_cbv, :][:, idx]
 
         searched[i] = True
@@ -819,7 +819,7 @@ def compute_star_variability(
             continue
         a = aper_arr[i]
         t_tile = core_tile[i]
-        n_cbv = int(np.count_nonzero(np.isfinite(cotrend_result.basis[t_tile, a, :, 0])))
+        n_cbv = cotrend_result.n_components(t_tile, a)
         cbv_rows = cotrend_result.basis[t_tile, a, :n_cbv, :][:, idx][:, keep]
         metrics2 = fit_star_variability_metrics(
             t_g[keep], y_norm[keep], err_norm[keep], cbv_rows, settings
@@ -880,7 +880,7 @@ def compute_star_variability(
             y_res = y_f - beta[1] * s_c
             a = aper_arr[i]
             t_tile = core_tile[i]
-            n_cbv = int(np.count_nonzero(np.isfinite(cotrend_result.basis[t_tile, a, :, 0])))
+            n_cbv = cotrend_result.n_components(t_tile, a)
             cbv_rows = cotrend_result.basis[t_tile, a, :n_cbv, :][:, idx][:, fin]
             metrics3 = fit_star_variability_metrics(t_g[fin], y_res, err_f, cbv_rows, settings)
             if metrics3 is None:

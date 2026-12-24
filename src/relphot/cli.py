@@ -1146,7 +1146,7 @@ def _run_search(args: argparse.Namespace) -> int:
         transit_rows.append(row)
 
         a_i = int(transit_result.aper[i])
-        n_cbv = int(np.count_nonzero(np.isfinite(cotrend_result.basis[t_tile, a_i, :, 0])))
+        n_cbv = cotrend_result.n_components(t_tile, a_i)
         cbv_rows = cotrend_result.basis[t_tile, a_i, :n_cbv, :]
         y = lc[i, :, a_i]
         err = lc_err[i, :, a_i] * transit_result.frame_error_scale[t_tile, a_i, :]

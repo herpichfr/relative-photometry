@@ -969,7 +969,7 @@ def search_transits(
         if n_good_arr[i] < search.min_epochs:
             continue
 
-        n_cbv_avail = int(np.count_nonzero(np.isfinite(cotrend_result.basis[t_tile, a, :, 0])))
+        n_cbv_avail = cotrend_result.n_components(t_tile, a)
         if n_cbv_avail == 0 and (t_tile, a) not in warned_no_cbv:
             logger.warning("tile %d, aperture %d: no CBVs available; poly-only nuisance", t_tile, a)
             warned_no_cbv.add((t_tile, a))
@@ -1018,7 +1018,7 @@ def search_transits(
             )
             if np.count_nonzero(good2) < search.min_epochs:
                 continue
-            n_cbv2 = int(np.count_nonzero(np.isfinite(cotrend_result.basis[t_tile, a2, :, 0])))
+            n_cbv2 = cotrend_result.n_components(t_tile, a2)
             cbv_rows2 = cotrend_result.basis[t_tile, a2, :n_cbv2, :]
             err2 = lc_err[i, :, a2] * frame_error_scale[t_tile, a2, :]
             med2 = nanmedian_quiet(np.where(good2, lc[i, :, a2], np.nan))
