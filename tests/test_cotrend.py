@@ -65,6 +65,42 @@ def test_compute_cbvs_recovers_common_mode_signal() -> None:
     assert result.explained_variance_ratio[0, 0, 0] > 0.5
 
 
+def test_n_components_counts_cbvs_when_first_frames_are_cut() -> None:
+    """Regression: frame 0 cut must not hide the CBVs (night 20260210)."""
+    lc, _common = _synthetic_ensemble()
+    n_stars = lc.shape[0]
+    tilemap = _FakeTileMap(np.zeros(n_stars, dtype=np.int64))
+    comparison_result = _FakeComparisonResult(np.ones((n_stars, 1), dtype=bool))
+    settings = Settings()
+
+    all_kept = np.ones(lc.shape[1], dtype=bool)
+    ref = compute_cbvs(tilemap, comparison_result, lc, all_kept, settings.search)
+    n_ref = ref.n_components(0, 0)
+    assert n_ref >= 1
+
+    frame_kept = all_kept.copy()
+    frame_kept[:5] = False
+    result = compute_cbvs(tilemap, comparison_result, lc, frame_kept, settings.search)
+    # basis is NaN on the cut frames, frame 0 included ...
+    assert np.all(np.isnan(result.basis[0, 0, :, 0]))
+    # ... yet the components exist on the kept frames and are counted.
+    n = result.n_components(0, 0)
+    assert n >= 1
+    assert np.all(np.isfinite(result.basis[0, 0, :n][:, frame_kept]))
+    assert np.all(np.isnan(result.basis[0, 0, n:]))
+
+
+def test_n_components_zero_when_no_cbvs() -> None:
+    lc, _common = _synthetic_ensemble(n_stars=2)
+    tilemap = _FakeTileMap(np.zeros(2, dtype=np.int64))
+    comparison_result = _FakeComparisonResult(np.ones((2, 1), dtype=bool))
+    settings = Settings()
+    result = compute_cbvs(
+        tilemap, comparison_result, lc, np.ones(lc.shape[1], dtype=bool), settings.search
+    )
+    assert result.n_components(0, 0) == 0
+
+
 def test_compute_cbvs_too_few_comparison_stars_warns_and_skips(caplog) -> None:
     lc, _common = _synthetic_ensemble(n_stars=2)
     core_tile = np.zeros(2, dtype=np.int64)

@@ -63,6 +63,16 @@ class CotrendResult:
     def n_cbv(self) -> int:
         return int(self.basis.shape[2])
 
+    def n_components(self, tile: int, aperture: int) -> int:
+        """Number of CBVs actually produced for ``(tile, aperture)``.
+
+        A component exists when it is finite on ANY frame: ``basis`` is NaN on
+        every cut frame, so probing a single frame (e.g. frame 0) reports no
+        CBVs at all whenever that frame was cut. Components are filled in
+        order, so the count is also the slice length ``basis[t, a, :n]``.
+        """
+        return int(np.count_nonzero(np.isfinite(self.basis[tile, aperture]).any(axis=-1)))
+
 
 def _normalised_matrix(sub: np.ndarray, settings: SearchSettings) -> np.ndarray | None:
     """(n_rows_kept, n_kept_frames) normalised, clipped, gap-filled residual matrix.
@@ -272,7 +282,7 @@ def select_star_epochs(
     if not np.isfinite(med) or med == 0:
         return False, a, empty_f, empty_f, empty_f, np.empty((0, 0)), empty_i
 
-    n_cbv = int(np.count_nonzero(np.isfinite(cotrend_result.basis[t_tile, a, :, 0])))
+    n_cbv = cotrend_result.n_components(t_tile, a)
     cbv_rows = cotrend_result.basis[t_tile, a, :n_cbv, :][:, idx]
     return True, a, t_g, y / med, err / med, cbv_rows, idx
 
